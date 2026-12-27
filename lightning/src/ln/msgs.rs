@@ -245,6 +245,48 @@ pub struct CommonOpenChannelFields {
 	/// The channel type that this channel will represent. As defined in the latest
 	/// specification, this field is required. However, it is an `Option` for legacy reasons.
 	pub channel_type: Option<ChannelTypeFeatures>,
+	/// RGB funding consignment location.
+	pub rgb_context_data: Option<Vec<u8>>,
+	/// Negotiated asset channel terms.
+	pub asset_open: Option<AssetChannelOpen>,
+}
+
+/// Protocol identifier for Runes.
+pub const ASSET_PROTOCOL_RUNES: u16 = 1;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+/// Asset terms sent at channel opening.
+pub struct AssetChannelOpen {
+	/// Asset protocol identifier.
+	pub protocol: u16,
+	/// Protocol-specific asset identifier.
+	pub asset_id: [u8; 12],
+	/// Asset units in the funding output.
+	pub funding_asset_amount: u64,
+	/// Minimum satoshis per asset output.
+	pub carrier_sat: u64,
+}
+
+impl AssetChannelOpen {
+	/// Constructs terms for a rune identified by block and transaction.
+	pub fn runes(block: u64, tx: u32, funding_asset_amount: u64, carrier_sat: u64) -> Self {
+		let mut asset_id = [0u8; 12];
+		asset_id[..8].copy_from_slice(&block.to_be_bytes());
+		asset_id[8..].copy_from_slice(&tx.to_be_bytes());
+		Self { protocol: ASSET_PROTOCOL_RUNES, asset_id, funding_asset_amount, carrier_sat }
+	}
+
+	/// Returns the rune identifier for Runes channels.
+	pub fn rune_id(&self) -> Option<(u64, u32)> {
+		if self.protocol != ASSET_PROTOCOL_RUNES {
+			return None;
+		}
+		let mut block = [0u8; 8];
+		block.copy_from_slice(&self.asset_id[..8]);
+		let mut tx = [0u8; 4];
+		tx.copy_from_slice(&self.asset_id[8..]);
+		Some((u64::from_be_bytes(block), u32::from_be_bytes(tx)))
+	}
 }
 
 impl CommonOpenChannelFields {
@@ -771,6 +813,10 @@ pub struct UpdateAddHTLC {
 	///
 	/// [`ReleaseHeldHtlc`]: crate::onion_message::async_payments::ReleaseHeldHtlc
 	pub hold_htlc: Option<()>,
+	/// RGB units transferred.
+	pub rgb_amount: Option<u64>,
+	/// Asset units transferred.
+	pub asset_amount: Option<u64>,
 }
 
 /// An [`onion message`] to be sent to or received from a peer.
@@ -2977,6 +3023,8 @@ impl_writeable!(ClosingSignedFeeRange, {
 	max_fee_satoshis
 });
 
+impl_writeable!(AssetChannelOpen, { protocol, asset_id, funding_asset_amount, carrier_sat });
+
 #[cfg(not(taproot))]
 impl_writeable_msg!(CommitmentSigned, {
 	channel_id,
@@ -3113,6 +3161,8 @@ impl Writeable for OpenChannel {
 		encode_tlv_stream!(w, {
 			(0, self.common_fields.shutdown_scriptpubkey.as_ref().map(|s| WithoutLength(s)), option), // Don't encode length twice.
 			(1, self.common_fields.channel_type, option),
+			(827167, self.common_fields.rgb_context_data, option),
+			(827175, self.common_fields.asset_open, option),
 		});
 		Ok(())
 	}
@@ -3141,9 +3191,13 @@ impl LengthReadable for OpenChannel {
 
 		let mut shutdown_scriptpubkey: Option<ScriptBuf> = None;
 		let mut channel_type: Option<ChannelTypeFeatures> = None;
+		let mut rgb_context_data: Option<Vec<u8>> = None;
+		let mut asset_open: Option<AssetChannelOpen> = None;
 		decode_tlv_stream!(r, {
 			(0, shutdown_scriptpubkey, (option, encoding: (ScriptBuf, WithoutLength))),
 			(1, channel_type, option),
+			(827167, rgb_context_data, option),
+			(827175, asset_open, option),
 		});
 		Ok(OpenChannel {
 			common_fields: CommonOpenChannelFields {
@@ -3165,6 +3219,8 @@ impl LengthReadable for OpenChannel {
 				channel_flags,
 				shutdown_scriptpubkey,
 				channel_type,
+				rgb_context_data,
+				asset_open,
 			},
 			push_msat,
 			channel_reserve_satoshis,
@@ -3197,6 +3253,8 @@ impl Writeable for OpenChannelV2 {
 			(0, self.common_fields.shutdown_scriptpubkey.as_ref().map(|s| WithoutLength(s)), option), // Don't encode length twice.
 			(1, self.common_fields.channel_type, option),
 			(2, self.require_confirmed_inputs, option),
+			(827167, self.common_fields.rgb_context_data, option),
+			(827175, self.common_fields.asset_open, option),
 		});
 		Ok(())
 	}
@@ -3227,10 +3285,14 @@ impl LengthReadable for OpenChannelV2 {
 		let mut shutdown_scriptpubkey: Option<ScriptBuf> = None;
 		let mut channel_type: Option<ChannelTypeFeatures> = None;
 		let mut require_confirmed_inputs: Option<()> = None;
+		let mut rgb_context_data: Option<Vec<u8>> = None;
+		let mut asset_open: Option<AssetChannelOpen> = None;
 		decode_tlv_stream!(r, {
 			(0, shutdown_scriptpubkey, (option, encoding: (ScriptBuf, WithoutLength))),
 			(1, channel_type, option),
 			(2, require_confirmed_inputs, option),
+			(827167, rgb_context_data, option),
+			(827175, asset_open, option),
 		});
 		Ok(OpenChannelV2 {
 			common_fields: CommonOpenChannelFields {
@@ -3252,6 +3314,8 @@ impl LengthReadable for OpenChannelV2 {
 				channel_flags,
 				shutdown_scriptpubkey,
 				channel_type,
+				rgb_context_data,
+				asset_open,
 			},
 			funding_feerate_sat_per_1000_weight,
 			locktime,
@@ -3368,6 +3432,8 @@ impl_writeable_msg!(UpdateAddHTLC, {
 	// TODO: currently we may fail to read the `ChannelManager` if we write a new even TLV in this message
 	// and then downgrade. Once this is fixed, update the type here to match BOLTs PR 989.
 	(75537, hold_htlc, option),
+	(827167, rgb_amount, option),
+	(827177, asset_amount, option),
 });
 
 impl LengthReadable for OnionMessage {
@@ -4940,6 +5006,8 @@ mod tests {
 				} else {
 					None
 				},
+				rgb_context_data: None,
+				asset_open: None,
 			},
 			push_msat: 2536655962884945560,
 			channel_reserve_satoshis: 8665828695742877976,
@@ -4980,6 +5048,204 @@ mod tests {
 		do_encoding_open_channel(true, false, true);
 		do_encoding_open_channel(true, true, false);
 		do_encoding_open_channel(true, true, true);
+	}
+
+	#[test]
+	fn rgb_context_data_round_trips_as_tlv_827167() {
+		const URL: &str = "http://127.0.0.1:8500/rgb/consignments/{txid}?format=zip";
+
+		let mut msg = msgs::OpenChannel {
+			common_fields: msgs::CommonOpenChannelFields {
+				chain_hash: ChainHash::using_genesis_block(Network::Bitcoin),
+				temporary_channel_id: ChannelId::from_bytes([2; 32]),
+				funding_satoshis: 1311768467284833366,
+				dust_limit_satoshis: 3608586615801332854,
+				max_htlc_value_in_flight_msat: 8517154655701053848,
+				htlc_minimum_msat: 2316138423780173,
+				commitment_feerate_sat_per_1000_weight: 821716,
+				to_self_delay: 49340,
+				max_accepted_htlcs: 49340,
+				funding_pubkey: pubkey_from_hex(1),
+				revocation_basepoint: pubkey_from_hex(2),
+				payment_basepoint: pubkey_from_hex(3),
+				delayed_payment_basepoint: pubkey_from_hex(4),
+				htlc_basepoint: pubkey_from_hex(5),
+				first_per_commitment_point: pubkey_from_hex(6),
+				channel_flags: 0,
+				shutdown_scriptpubkey: None,
+				channel_type: None,
+				rgb_context_data: Some(URL.as_bytes().to_vec()),
+				asset_open: None,
+			},
+			push_msat: 2536655962884945560,
+			channel_reserve_satoshis: 8665828695742877976,
+		};
+
+		let encoded = msg.encode();
+
+		let mut expected = vec![0xfe, 0x00, 0x0c, 0x9f, 0x1f, (URL.len() + 2) as u8];
+		expected.extend_from_slice(&(URL.len() as u16).to_be_bytes());
+		expected.extend_from_slice(URL.as_bytes());
+		assert!(
+			encoded.windows(expected.len()).any(|w| w == &expected[..]),
+			"rgb_context_data TLV not found on the wire"
+		);
+
+		let decoded =
+			msgs::OpenChannel::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded.common_fields.rgb_context_data, Some(URL.as_bytes().to_vec()));
+
+		msg.common_fields.rgb_context_data = None;
+		let plain = msg.encode();
+		assert!(plain.windows(5).all(|w| w != [0xfe, 0x00, 0x0c, 0x9f, 0x1f]));
+		let decoded = msgs::OpenChannel::read_from_fixed_length_buffer(&mut &plain[..]).unwrap();
+		assert_eq!(decoded.common_fields.rgb_context_data, None);
+	}
+
+	#[test]
+	fn asset_open_round_trips_as_tlv_827175() {
+		let asset_open = msgs::AssetChannelOpen::runes(840_000, 3, 10_000_000_000_000_000, 330);
+		assert_eq!(asset_open.rune_id(), Some((840_000, 3)));
+
+		let mut msg = msgs::OpenChannel {
+			common_fields: msgs::CommonOpenChannelFields {
+				chain_hash: ChainHash::using_genesis_block(Network::Bitcoin),
+				temporary_channel_id: ChannelId::from_bytes([2; 32]),
+				funding_satoshis: 1311768467284833366,
+				dust_limit_satoshis: 3608586615801332854,
+				max_htlc_value_in_flight_msat: 8517154655701053848,
+				htlc_minimum_msat: 2316138423780173,
+				commitment_feerate_sat_per_1000_weight: 821716,
+				to_self_delay: 49340,
+				max_accepted_htlcs: 49340,
+				funding_pubkey: pubkey_from_hex(1),
+				revocation_basepoint: pubkey_from_hex(2),
+				payment_basepoint: pubkey_from_hex(3),
+				delayed_payment_basepoint: pubkey_from_hex(4),
+				htlc_basepoint: pubkey_from_hex(5),
+				first_per_commitment_point: pubkey_from_hex(6),
+				channel_flags: 0,
+				shutdown_scriptpubkey: None,
+				channel_type: None,
+				rgb_context_data: None,
+				asset_open: Some(asset_open),
+			},
+			push_msat: 2536655962884945560,
+			channel_reserve_satoshis: 8665828695742877976,
+		};
+
+		let encoded = msg.encode();
+
+		let mut expected = vec![0xfe, 0x00, 0x0c, 0x9f, 0x27, 30];
+		expected.extend_from_slice(&msgs::ASSET_PROTOCOL_RUNES.to_be_bytes());
+		expected.extend_from_slice(&840_000u64.to_be_bytes());
+		expected.extend_from_slice(&3u32.to_be_bytes());
+		expected.extend_from_slice(&10_000_000_000_000_000u64.to_be_bytes());
+		expected.extend_from_slice(&330u64.to_be_bytes());
+		assert!(encoded.ends_with(&expected), "asset_open TLV not found at the end of the stream");
+
+		let decoded = msgs::OpenChannel::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded.common_fields.asset_open, Some(asset_open));
+
+		let mut short = encoded.clone();
+		short.pop();
+		let len_at = short.len() - 30;
+		short[len_at] = 29;
+		assert!(msgs::OpenChannel::read_from_fixed_length_buffer(&mut &short[..]).is_err());
+
+		msg.common_fields.asset_open = None;
+		let plain = msg.encode();
+		assert!(plain.windows(5).all(|w| w != [0xfe, 0x00, 0x0c, 0x9f, 0x27]));
+		let decoded = msgs::OpenChannel::read_from_fixed_length_buffer(&mut &plain[..]).unwrap();
+		assert_eq!(decoded.common_fields.asset_open, None);
+	}
+
+	#[test]
+	fn rgb_amount_round_trips_on_update_add_htlc() {
+		const AMOUNT: u64 = 777_000_000;
+
+		let mut msg = msgs::UpdateAddHTLC {
+			channel_id: ChannelId::from_bytes([2; 32]),
+			htlc_id: 2316138423780173,
+			amount_msat: 2_000_000,
+			payment_hash: PaymentHash([1; 32]),
+			cltv_expiry: 821716,
+			onion_routing_packet: msgs::OnionPacket {
+				version: 0,
+				public_key: Ok(pubkey_from_hex(1)),
+				hop_data: [0; 20 * 65],
+				hmac: [0; 32],
+			},
+			skimmed_fee_msat: None,
+			blinding_point: None,
+			hold_htlc: None,
+			rgb_amount: Some(AMOUNT),
+			asset_amount: None,
+		};
+
+		let encoded = msg.encode();
+		assert!(
+			encoded.windows(5).any(|w| w == [0xfe, 0x00, 0x0c, 0x9f, 0x1f]),
+			"rgb_amount TLV not found on the wire"
+		);
+		let decoded = msgs::UpdateAddHTLC::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded.rgb_amount, Some(AMOUNT));
+
+		msg.rgb_amount = None;
+		let plain = msg.encode();
+		assert!(plain.windows(5).all(|w| w != [0xfe, 0x00, 0x0c, 0x9f, 0x1f]));
+		let decoded = msgs::UpdateAddHTLC::read_from_fixed_length_buffer(&mut &plain[..]).unwrap();
+		assert_eq!(decoded.rgb_amount, None);
+		assert_eq!(decoded.amount_msat, 2_000_000);
+	}
+
+	#[test]
+	fn asset_amount_round_trips_on_update_add_htlc() {
+		const AMOUNT: u64 = 10_000_000_000_000_000;
+		const TLV_TYPE: [u8; 5] = [0xfe, 0x00, 0x0c, 0x9f, 0x29];
+
+		let mut msg = msgs::UpdateAddHTLC {
+			channel_id: ChannelId::from_bytes([2; 32]),
+			htlc_id: 7,
+			amount_msat: 354_000,
+			payment_hash: PaymentHash([1; 32]),
+			cltv_expiry: 821716,
+			onion_routing_packet: msgs::OnionPacket {
+				version: 0,
+				public_key: Ok(pubkey_from_hex(1)),
+				hop_data: [0; 20 * 65],
+				hmac: [0; 32],
+			},
+			skimmed_fee_msat: None,
+			blinding_point: None,
+			hold_htlc: None,
+			rgb_amount: None,
+			asset_amount: Some(AMOUNT),
+		};
+
+		let encoded = msg.encode();
+		assert!(
+			encoded.windows(5).any(|w| w == TLV_TYPE),
+			"asset_amount TLV not found on the wire"
+		);
+		let decoded =
+			msgs::UpdateAddHTLC::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded.asset_amount, Some(AMOUNT));
+		assert_eq!(decoded.rgb_amount, None);
+		assert_eq!(decoded, msg);
+
+		msg.asset_amount = None;
+		let plain = msg.encode();
+		assert!(plain.windows(5).all(|w| w != TLV_TYPE));
+		assert_eq!(plain.len() + TLV_TYPE.len() + 1 + 8, encoded.len());
+		let decoded = msgs::UpdateAddHTLC::read_from_fixed_length_buffer(&mut &plain[..]).unwrap();
+		assert_eq!(decoded.asset_amount, None);
+	}
+
+	fn pubkey_from_hex(n: u8) -> PublicKey {
+		let secp_ctx = Secp256k1::new();
+		let hex: String = core::iter::repeat(format!("{:02x}", n)).take(32).collect();
+		get_keys_from!(&hex, secp_ctx).1
 	}
 
 	fn do_encoding_open_channelv2(
@@ -5048,6 +5314,8 @@ mod tests {
 				} else {
 					None
 				},
+				rgb_context_data: None,
+				asset_open: None,
 			},
 			funding_feerate_sat_per_1000_weight: 821716,
 			locktime: 305419896,
@@ -5865,6 +6133,8 @@ mod tests {
 			skimmed_fee_msat: None,
 			blinding_point: None,
 			hold_htlc: None,
+			rgb_amount: None,
+			asset_amount: None,
 		};
 		let encoded_value = update_add_htlc.encode();
 		let target_value = <Vec<u8>>::from_hex("020202020202020202020202020202020202020202020202020202020202020200083a840000034d32144668701144760101010101010101010101010101010101010101010101010101010101010101000c89d4ff031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202").unwrap();

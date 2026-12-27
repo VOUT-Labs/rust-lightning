@@ -454,13 +454,9 @@ impl From<Network> for Currency {
 	fn from(network: Network) -> Self {
 		match network {
 			Network::Bitcoin => Currency::Bitcoin,
-			Network::Testnet => Currency::BitcoinTestnet,
+			Network::Testnet | Network::Testnet4 => Currency::BitcoinTestnet,
 			Network::Regtest => Currency::Regtest,
 			Network::Signet => Currency::Signet,
-			_ => {
-				debug_assert!(false, "Need to handle new rust-bitcoin network type");
-				Currency::Regtest
-			},
 		}
 	}
 }

@@ -12,6 +12,7 @@
 
 use crate::ln::channel::MAX_FUNDING_SATOSHIS_NO_WUMBO;
 use crate::ln::channelmanager::{BREAKDOWN_TIMEOUT, MAX_LOCAL_BREAKDOWN_TIMEOUT};
+use crate::ln::msgs::AssetChannelOpen;
 
 #[cfg(fuzzing)]
 use crate::util::ser::Readable;
@@ -974,6 +975,14 @@ pub struct UserConfig {
 	///
 	/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
 	pub reject_inbound_splices: bool,
+	/// RGB funding consignment location.
+	pub rgb_context_data: Option<Vec<u8>>,
+	/// Advertise bLIP-0070 channel support.
+	pub advertise_rgb_channel: bool,
+	/// Outbound asset channel terms.
+	pub asset_open: Option<AssetChannelOpen>,
+	/// Advertise asset channel support.
+	pub advertise_asset_channel: bool,
 }
 
 impl Default for UserConfig {
@@ -992,6 +1001,10 @@ impl Default for UserConfig {
 			enable_htlc_hold: false,
 			hold_outbound_htlcs_at_next_hop: false,
 			reject_inbound_splices: true,
+			rgb_context_data: None,
+			advertise_rgb_channel: false,
+			asset_open: None,
+			advertise_asset_channel: false,
 		}
 	}
 }

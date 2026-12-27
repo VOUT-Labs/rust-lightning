@@ -499,6 +499,7 @@ pub fn do_test_update_fee_that_funder_cannot_afford(channel_type_features: Chann
 			non_buffer_feerate + 4,
 			nondust_htlcs,
 			&local_chan.funding().channel_transaction_parameters.as_counterparty_broadcastable(),
+			None,
 			&secp_ctx,
 		);
 		let params = &local_chan.funding().channel_transaction_parameters;
@@ -600,6 +601,7 @@ pub fn test_update_fee_that_saturates_subs() {
 			FEERATE,
 			nondust_htlcs,
 			&local_chan.funding().channel_transaction_parameters.as_counterparty_broadcastable(),
+			None,
 			&secp_ctx,
 		);
 		let params = &local_chan.funding().channel_transaction_parameters;

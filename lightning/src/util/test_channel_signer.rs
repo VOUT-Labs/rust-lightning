@@ -8,8 +8,9 @@
 // licenses.
 
 use crate::ln::chan_utils::{
-	ChannelPublicKeys, ChannelTransactionParameters, ClosingTransaction, CommitmentTransaction,
-	HTLCOutputInCommitment, HolderCommitmentTransaction, TrustedCommitmentTransaction,
+	AssetClosingRequest, AssetCommitmentRequest, ChannelPublicKeys, ChannelTransactionParameters,
+	ClosingTransaction, CommitmentTransaction, HTLCOutputInCommitment, HolderCommitmentTransaction,
+	TrustedCommitmentTransaction,
 };
 use crate::ln::channel::{ANCHOR_OUTPUT_VALUE_SATOSHI, MIN_CHAN_DUST_LIMIT_SATOSHIS};
 use crate::ln::channel_keys::HtlcKey;
@@ -29,8 +30,9 @@ use core::cmp;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bitcoin::hashes::Hash;
+use bitcoin::opcodes::all::{OP_PUSHNUM_13, OP_RETURN};
+use bitcoin::script::{Instruction, PushBytesBuf, Script, ScriptBuf};
 use bitcoin::sighash;
-use bitcoin::sighash::EcdsaSighashType;
 use bitcoin::transaction::Transaction;
 use bitcoin::Txid;
 
@@ -262,6 +264,74 @@ impl ChannelSigner for TestChannelSigner {
 	fn channel_keys_id(&self) -> [u8; 32] {
 		self.inner.channel_keys_id()
 	}
+
+	fn asset_commitment_anchor(&self, request: &AssetCommitmentRequest<'_>) -> Option<ScriptBuf> {
+		let balances = [
+			(request.balances.to_broadcaster, request.broadcaster_asset_amount),
+			(request.balances.to_countersignatory, request.countersignatory_asset_amount),
+		];
+		let htlcs = request
+			.nondust_htlcs
+			.iter()
+			.map(|htlc| (htlc.transaction_output_index, htlc.asset_amount.unwrap_or(0)));
+		let shares: Vec<_> = balances.into_iter().chain(htlcs).collect();
+		test_asset_anchor(request.asset_open.funding_asset_amount, &shares)
+	}
+
+	fn asset_closing_anchor(&self, request: &AssetClosingRequest<'_>) -> Option<ScriptBuf> {
+		let shares = [
+			(request.outputs.to_holder, request.holder_asset_amount),
+			(request.outputs.to_counterparty, request.counterparty_asset_amount),
+		];
+		test_asset_anchor(request.asset_open.funding_asset_amount, &shares)
+	}
+}
+
+fn test_asset_anchor(
+	funding_asset_amount: u64, shares: &[(Option<u32>, u64)],
+) -> Option<ScriptBuf> {
+	let total: u64 = shares.iter().map(|(_, amount)| amount).sum();
+	assert_eq!(
+		total, funding_asset_amount,
+		"an asset anchor must allocate the whole funding amount"
+	);
+	let mut placed = Vec::new();
+	for &(output, amount) in shares.iter().filter(|(_, amount)| *amount > 0) {
+		placed.push((u8::try_from(output?).ok()?, amount));
+	}
+	placed.sort();
+	let mut payload = Vec::new();
+	for (output, amount) in placed {
+		payload.push(output);
+		payload.extend_from_slice(&amount.to_be_bytes());
+	}
+	Some(
+		ScriptBuf::builder()
+			.push_opcode(OP_RETURN)
+			.push_opcode(OP_PUSHNUM_13)
+			.push_slice(PushBytesBuf::try_from(payload).ok()?)
+			.into_script(),
+	)
+}
+
+pub fn read_test_asset_anchor(anchor: &Script) -> Vec<(u32, u64)> {
+	let mut instructions = anchor.instructions();
+	assert_eq!(instructions.next(), Some(Ok(Instruction::Op(OP_RETURN))));
+	assert_eq!(instructions.next(), Some(Ok(Instruction::Op(OP_PUSHNUM_13))));
+	let payload = match instructions.next() {
+		Some(Ok(Instruction::PushBytes(payload))) => payload.as_bytes().to_vec(),
+		other => panic!("not a test asset anchor: {:?}", other),
+	};
+	assert!(instructions.next().is_none());
+	assert_eq!(payload.len() % 9, 0);
+	payload
+		.chunks(9)
+		.map(|share| {
+			let mut amount = [0; 8];
+			amount.copy_from_slice(&share[1..]);
+			(u32::from(share[0]), u64::from_be_bytes(amount))
+		})
+		.collect()
 }
 
 impl EcdsaChannelSigner for TestChannelSigner {
@@ -418,13 +488,7 @@ impl EcdsaChannelSigner for TestChannelSigner {
 			let channel_parameters =
 				&htlc_descriptor.channel_derivation_parameters.transaction_parameters;
 			let channel_type_features = &channel_parameters.channel_type_features;
-			let sighash_type = if channel_type_features.supports_anchors_zero_fee_htlc_tx()
-				|| channel_type_features.supports_anchor_zero_fee_commitments()
-			{
-				EcdsaSighashType::SinglePlusAnyoneCanPay
-			} else {
-				EcdsaSighashType::All
-			};
+			let sighash_type = crate::ln::chan_utils::htlc_tx_sighash_type(channel_type_features);
 			let sighash = &sighash::SighashCache::new(&*htlc_tx)
 				.p2wsh_signature_hash(
 					input,

@@ -253,6 +253,21 @@ pub enum BumpTransactionEvent {
 		/// The locktime required for the resulting HTLC transaction.
 		tx_lock_time: LockTime,
 	},
+	/// An asset claim requiring a fee-paying child.
+	SignedAssetClaim {
+		/// Closed channel identifier.
+		channel_id: ChannelId,
+		/// Peer of the closed channel.
+		counterparty_node_id: PublicKey,
+		/// Unique claim identifier.
+		claim_id: ClaimId,
+		/// Target package feerate in satoshis per 1,000 weight units.
+		package_target_feerate_sat_per_1000_weight: u32,
+		/// Signed parent claim.
+		claim_tx: Transaction,
+		/// Pay-to-anchor output for the fee-paying child.
+		anchor_descriptor: AnchorDescriptor,
+	},
 }
 
 /// An input that must be included in a transaction when performing coin selection through
@@ -1246,6 +1261,35 @@ where
 					);
 				});
 			},
+			BumpTransactionEvent::SignedAssetClaim {
+				claim_id,
+				package_target_feerate_sat_per_1000_weight,
+				claim_tx,
+				anchor_descriptor,
+				..
+			} => {
+				log_info!(
+					self.logger,
+					"Handling signed asset claim bump (claim_id = {}, claim_txid = {})",
+					log_bytes!(claim_id.0),
+					claim_tx.compute_txid()
+				);
+				self.handle_channel_close(
+					*claim_id,
+					*package_target_feerate_sat_per_1000_weight,
+					claim_tx,
+					0,
+					anchor_descriptor,
+				)
+				.await
+				.unwrap_or_else(|_| {
+					log_error!(
+						self.logger,
+						"Failed bumping asset claim fee for {}",
+						claim_tx.compute_txid()
+					);
+				});
+			},
 		}
 	}
 }
@@ -1406,5 +1450,95 @@ mod tests {
 		};
 
 		assert_eq!(anchor_descriptor.previous_utxo().script_pubkey, expected_script_pubkey);
+	}
+
+	struct PackageBroadcaster {
+		packages: Mutex<Vec<Vec<Transaction>>>,
+	}
+	impl BroadcasterInterface for PackageBroadcaster {
+		fn broadcast_transactions(&self, txs: &[&Transaction]) {
+			self.packages.lock().unwrap().push(txs.iter().map(|tx| (*tx).clone()).collect());
+		}
+	}
+
+	#[test]
+	fn a_signed_htlc_resolution_is_relayed_with_a_truc_child_of_its_p2a() {
+		use crate::events::bump_transaction::sync::{WalletSourceSync, WalletSync};
+		use crate::sync::Arc;
+		use crate::util::test_utils::TestWalletSource;
+		use bitcoin::secp256k1::SecretKey;
+		use bitcoin::WScriptHash;
+
+		let mut channel_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		channel_type.set_asset_channel_required();
+		let mut transaction_parameters = ChannelTransactionParameters::test_dummy(42_000_000);
+		transaction_parameters.channel_type_features = channel_type;
+
+		let payout = ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([7; 32]));
+		let witness =
+			Witness::from_slice(&[vec![], vec![1; 72], vec![2; 72], vec![], vec![3; 133]]);
+		let htlc_tx = Transaction {
+			version: Version::non_standard(3),
+			lock_time: LockTime::from_consensus(800_000),
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([43; 32]), vout: 2 },
+				script_sig: ScriptBuf::new(),
+				sequence: Sequence::ZERO,
+				witness,
+			}],
+			output: vec![
+				TxOut { value: Amount::from_sat(330), script_pubkey: payout },
+				TxOut { value: Amount::ZERO, script_pubkey: shared_anchor_script_pubkey() },
+			],
+		};
+		let htlc_txid = htlc_tx.compute_txid();
+		let anchor_outpoint = OutPoint { txid: htlc_txid, vout: 1 };
+
+		let wallet_source =
+			Arc::new(TestWalletSource::new(SecretKey::from_slice(&[43; 32]).unwrap()));
+		let wallet_utxo = OutPoint { txid: Txid::from_byte_array([44; 32]), vout: 0 };
+		wallet_source.add_utxo(wallet_utxo, Amount::from_sat(100_000));
+		let logger = TestLogger::new();
+		let wallet = WalletSync::new(Arc::clone(&wallet_source), &logger);
+		let broadcaster = PackageBroadcaster { packages: Mutex::new(Vec::new()) };
+		let signer = KeysManager::new(&[42; 32], 42, 42, true);
+		let handler = BumpTransactionEventHandlerSync::new(&broadcaster, &wallet, &signer, &logger);
+
+		let feerate = 2_500;
+		handler.handle_event(&BumpTransactionEvent::SignedAssetClaim {
+			channel_id: ChannelId([42; 32]),
+			counterparty_node_id: PublicKey::from_slice(&[2; 33]).unwrap(),
+			claim_id: ClaimId(htlc_txid.to_byte_array()),
+			package_target_feerate_sat_per_1000_weight: feerate,
+			claim_tx: htlc_tx.clone(),
+			anchor_descriptor: AnchorDescriptor {
+				channel_derivation_parameters: ChannelDerivationParameters {
+					value_satoshis: 42_000_000,
+					keys_id: [42; 32],
+					transaction_parameters,
+				},
+				outpoint: anchor_outpoint,
+				value: Amount::ZERO,
+			},
+		});
+
+		let packages = broadcaster.packages.lock().unwrap();
+		assert_eq!(packages.len(), 1);
+		assert_eq!(packages[0].len(), 2);
+		assert_eq!(packages[0][0], htlc_tx);
+
+		let child = &packages[0][1];
+		assert_eq!(child.version, Version::non_standard(3));
+		assert!(child.weight().to_wu() <= TRUC_CHILD_MAX_WEIGHT);
+		assert_eq!(child.input.len(), 2);
+		assert_eq!(child.input[0].previous_output, anchor_outpoint);
+		assert!(child.input[0].witness.is_empty());
+		assert_eq!(child.input[1].previous_output, wallet_utxo);
+		assert_eq!(child.output.len(), 1);
+		assert_eq!(child.output[0].script_pubkey, wallet_source.get_change_script().unwrap());
+
+		let fee = Amount::from_sat(100_000) - child.output[0].value;
+		let package_weight = htlc_tx.weight().to_wu() + child.weight().to_wu();
+		assert!(fee.to_sat() * 1000 / package_weight >= feerate as u64);
 	}
 }

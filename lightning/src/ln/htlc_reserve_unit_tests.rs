@@ -837,6 +837,8 @@ pub fn do_test_fee_spike_buffer(cfg: Option<UserConfig>, htlc_fails: bool) {
 		skimmed_fee_msat: None,
 		blinding_point: None,
 		hold_htlc: None,
+		rgb_amount: None,
+		asset_amount: None,
 	};
 
 	nodes[1].node.handle_update_add_htlc(node_a_id, &msg);
@@ -885,6 +887,8 @@ pub fn do_test_fee_spike_buffer(cfg: Option<UserConfig>, htlc_fails: bool) {
 		cltv_expiry: htlc_cltv,
 		payment_hash,
 		transaction_output_index: Some(1),
+		rgb_amount: None,
+		asset_amount: None,
 	};
 
 	let local_chan_balance_msat = chan_amt_sat * 1000 - push_amt_msat;
@@ -907,6 +911,7 @@ pub fn do_test_fee_spike_buffer(cfg: Option<UserConfig>, htlc_fails: bool) {
 			vec![accepted_htlc_info],
 			feerate_per_kw,
 			MIN_CHAN_DUST_LIMIT_SATOSHIS,
+			None,
 			&nodes[0].logger,
 		);
 		let params = &channel.funding().channel_transaction_parameters;
@@ -1078,6 +1083,8 @@ pub fn test_chan_reserve_violation_inbound_htlc_outbound_channel() {
 		skimmed_fee_msat: None,
 		blinding_point: None,
 		hold_htlc: None,
+		rgb_amount: None,
+		asset_amount: None,
 	};
 
 	nodes[0].node.handle_update_add_htlc(node_b_id, &msg);
@@ -1263,6 +1270,8 @@ pub fn test_chan_reserve_violation_inbound_htlc_inbound_chan() {
 		skimmed_fee_msat: None,
 		blinding_point: None,
 		hold_htlc: None,
+		rgb_amount: None,
+		asset_amount: None,
 	};
 
 	nodes[1].node.handle_update_add_htlc(node_a_id, &msg);
@@ -1646,6 +1655,8 @@ pub fn test_update_add_htlc_bolt2_receiver_check_max_htlc_limit() {
 		skimmed_fee_msat: None,
 		blinding_point: None,
 		hold_htlc: None,
+		rgb_amount: None,
+		asset_amount: None,
 	};
 
 	for i in 0..50 {
@@ -2214,6 +2225,8 @@ pub fn do_test_dust_limit_fee_accounting(can_afford: bool) {
 			cltv_expiry: 81,
 			payment_hash,
 			transaction_output_index: None,
+			rgb_amount: None,
+			asset_amount: None,
 		};
 		htlcs.push(accepted_htlc);
 	}
@@ -2252,6 +2265,8 @@ pub fn do_test_dust_limit_fee_accounting(can_afford: bool) {
 		skimmed_fee_msat: None,
 		blinding_point: None,
 		hold_htlc: None,
+		rgb_amount: None,
+		asset_amount: None,
 	};
 
 	nodes[1].node.handle_update_add_htlc(node_a_id, &msg);
@@ -2329,6 +2344,8 @@ pub fn do_test_dust_limit_fee_accounting(can_afford: bool) {
 			cltv_expiry,
 			payment_hash: payment_hash_0_1,
 			transaction_output_index: None,
+			rgb_amount: None,
+			asset_amount: None,
 		};
 		htlcs.push(accepted_htlc_info);
 
@@ -2350,6 +2367,7 @@ pub fn do_test_dust_limit_fee_accounting(can_afford: bool) {
 				FEERATE_PER_KW,
 				htlcs,
 				&channel.funding().channel_transaction_parameters.as_counterparty_broadcastable(),
+				None,
 				&secp_ctx,
 			);
 			let params = &channel.funding().channel_transaction_parameters;

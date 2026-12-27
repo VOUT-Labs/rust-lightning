@@ -131,6 +131,8 @@ pub fn fake_network_test() {
 			fee_msat: 0,
 			cltv_expiry_delta: chan_3.0.contents.cltv_expiry_delta as u32,
 			maybe_announced_channel: true,
+			rgb_amount: None,
+			asset_amount: None,
 		},
 		RouteHop {
 			pubkey: node_d_id,
@@ -140,6 +142,8 @@ pub fn fake_network_test() {
 			fee_msat: 0,
 			cltv_expiry_delta: chan_4.1.contents.cltv_expiry_delta as u32,
 			maybe_announced_channel: true,
+			rgb_amount: None,
+			asset_amount: None,
 		},
 		RouteHop {
 			pubkey: node_b_id,
@@ -149,6 +153,8 @@ pub fn fake_network_test() {
 			fee_msat: 1000000,
 			cltv_expiry_delta: TEST_FINAL_CLTV,
 			maybe_announced_channel: true,
+			rgb_amount: None,
+			asset_amount: None,
 		},
 	];
 	hops[1].fee_msat = chan_4.1.contents.fee_base_msat as u64
@@ -175,6 +181,8 @@ pub fn fake_network_test() {
 			fee_msat: 0,
 			cltv_expiry_delta: chan_3.1.contents.cltv_expiry_delta as u32,
 			maybe_announced_channel: true,
+			rgb_amount: None,
+			asset_amount: None,
 		},
 		RouteHop {
 			pubkey: node_c_id,
@@ -184,6 +192,8 @@ pub fn fake_network_test() {
 			fee_msat: 0,
 			cltv_expiry_delta: chan_2.1.contents.cltv_expiry_delta as u32,
 			maybe_announced_channel: true,
+			rgb_amount: None,
+			asset_amount: None,
 		},
 		RouteHop {
 			pubkey: node_b_id,
@@ -193,6 +203,8 @@ pub fn fake_network_test() {
 			fee_msat: 1000000,
 			cltv_expiry_delta: TEST_FINAL_CLTV,
 			maybe_announced_channel: true,
+			rgb_amount: None,
+			asset_amount: None,
 		},
 	];
 	hops[1].fee_msat = chan_2.1.contents.fee_base_msat as u64
@@ -2269,6 +2281,8 @@ pub fn fail_backward_pending_htlc_upon_channel_failure() {
 			skimmed_fee_msat: None,
 			blinding_point: None,
 			hold_htlc: None,
+			rgb_amount: None,
+			asset_amount: None,
 		};
 		nodes[0].node.handle_update_add_htlc(node_b_id, &update_add_htlc);
 	}

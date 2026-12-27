@@ -661,6 +661,8 @@ pub(crate) fn set_max_path_length(
 		fee_msat: final_value_msat_with_overpay_buffer,
 		cltv_expiry_delta,
 		maybe_announced_channel: false,
+		rgb_amount: None,
+		asset_amount: None,
 	};
 	let mut num_reserved_bytes: usize = 0;
 	let build_payloads_res = build_onion_payloads_callback(
@@ -3013,6 +3015,8 @@ mod tests {
 					fee_msat: 0,
 					cltv_expiry_delta: 0,
 					maybe_announced_channel: true, // We fill in the payloads manually instead of generating them from RouteHops.
+					rgb_amount: None,
+					asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(
@@ -3028,6 +3032,8 @@ mod tests {
 					fee_msat: 0,
 					cltv_expiry_delta: 0,
 					maybe_announced_channel: true, // We fill in the payloads manually instead of generating them from RouteHops.
+					rgb_amount: None,
+					asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(
@@ -3043,6 +3049,8 @@ mod tests {
 					fee_msat: 0,
 					cltv_expiry_delta: 0,
 					maybe_announced_channel: true, // We fill in the payloads manually instead of generating them from RouteHops.
+					rgb_amount: None,
+					asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(
@@ -3058,6 +3066,8 @@ mod tests {
 					fee_msat: 0,
 					cltv_expiry_delta: 0,
 					maybe_announced_channel: true, // We fill in the payloads manually instead of generating them from RouteHops.
+					rgb_amount: None,
+					asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(
@@ -3073,6 +3083,8 @@ mod tests {
 					fee_msat: 0,
 					cltv_expiry_delta: 0,
 					maybe_announced_channel: true, // We fill in the payloads manually instead of generating them from RouteHops.
+					rgb_amount: None,
+					asset_amount: None,
 				},
 			],
 			blinded_tail: None,
@@ -3570,6 +3582,8 @@ mod tests {
 					fee_msat: 3_000,
 					cltv_expiry_delta: 24,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				},
 
 				// Carol
@@ -3581,6 +3595,8 @@ mod tests {
 					fee_msat: 153_000,
 					cltv_expiry_delta: 0,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				},
 			],
 			blinded_tail: Some(BlindedTail {
@@ -3850,6 +3866,8 @@ mod tests {
 				fee_msat: 0,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: true,
+				rgb_amount: None,
+				asset_amount: None,
 			});
 		}
 		let path = Path { hops, blinded_tail: None };

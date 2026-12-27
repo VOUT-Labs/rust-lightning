@@ -24,6 +24,8 @@ pub mod msgs;
 pub mod onion_payment;
 pub mod our_peer_storage;
 pub mod peer_handler;
+/// RGB channel allocations and anchor requests.
+pub mod rgb;
 pub mod script;
 pub mod types;
 
@@ -53,6 +55,8 @@ pub use onion_utils::{create_payment_onion, LocalHTLCFailureReason};
 // without the node parameter being mut. This is incorrect, and thus newer rustcs will complain
 // about an unnecessary mut. Thus, we silence the unused_mut warning in two test modules below.
 
+#[cfg(test)]
+mod asset_channel_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
 mod async_payments_tests;
@@ -103,6 +107,8 @@ mod payment_tests;
 mod priv_short_conf_tests;
 #[cfg(test)]
 mod quiescence_tests;
+#[cfg(test)]
+mod settled_balance_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
 mod reload_tests;

@@ -1454,6 +1454,7 @@ fn do_test_closing_signed(extra_closing_signed: bool, reconnect: bool) {
 				holder_script.into(),
 				counterparty_script.into(),
 				funding_outpoint,
+				None,
 			);
 
 			let per_peer_state = nodes[1].node.per_peer_state.read().unwrap();

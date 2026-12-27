@@ -30,8 +30,9 @@ use crate::chain::chaininterface::{
 	fee_for_weight, ConfirmationTarget, FeeEstimator, LowerBoundedFeeEstimator,
 };
 use crate::chain::package::WEIGHT_REVOKED_OUTPUT;
-use crate::ln::msgs::DecodeError;
-use crate::sign::EntropySource;
+use crate::ln::msgs::{AssetChannelOpen, DecodeError};
+use crate::ln::rgb::RgbBalanceOutputs;
+use crate::sign::{ChannelSigner, EntropySource};
 use crate::types::payment::{PaymentHash, PaymentPreimage};
 use crate::util::ser::{Readable, ReadableArgs, RequiredWrapper, Writeable, Writer};
 use crate::util::transaction_utils;
@@ -57,13 +58,17 @@ use core::ops::Deref;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
+/// Maximum pending HTLCs per direction.
+pub const ASSET_CHANNEL_MAX_HTLCS: u16 = 2;
+
 /// Maximum number of in-flight HTLCs in each direction allowed by the lightning protocol.
 ///
-/// 483 for non-zero-fee-commitment channels and 114 for zero-fee-commitment channels.
 ///
 /// Actual maximums can be set equal to or below this value by each channel participant.
 pub fn max_htlcs(channel_type: &ChannelTypeFeatures) -> u16 {
-	if channel_type.supports_anchor_zero_fee_commitments() {
+	if channel_type.supports_asset_channel() {
+		ASSET_CHANNEL_MAX_HTLCS
+	} else if channel_type.supports_anchor_zero_fee_commitments() {
 		// TRUC restricts the size of our commitment transactions to 10K vB rather than 100K vB
 		114
 	} else {
@@ -155,7 +160,9 @@ pub(crate) const P2WSH_TXOUT_WEIGHT: u64 =
 pub fn htlc_success_tx_weight(channel_type_features: &ChannelTypeFeatures) -> u64 {
 	const HTLC_SUCCESS_TX_WEIGHT: u64 = 703;
 	const HTLC_SUCCESS_ANCHOR_TX_WEIGHT: u64 = 706;
-	if channel_type_features.supports_anchors_zero_fee_htlc_tx() { HTLC_SUCCESS_ANCHOR_TX_WEIGHT } else { HTLC_SUCCESS_TX_WEIGHT }
+	let base = if channel_type_features.supports_anchors_zero_fee_htlc_tx() { HTLC_SUCCESS_ANCHOR_TX_WEIGHT } else { HTLC_SUCCESS_TX_WEIGHT };
+	base + if rgb_htlc_anchor_applies(channel_type_features) { COMMITMENT_TX_RGB_OPRET_WEIGHT } else { 0 }
+		+ asset_htlc_anchor_output_weight(channel_type_features)
 }
 
 /// Gets the weight of a single input-output pair in externally funded HTLC-success transactions
@@ -176,7 +183,17 @@ pub fn aggregated_htlc_success_input_output_pair_weight(
 pub fn htlc_timeout_tx_weight(channel_type_features: &ChannelTypeFeatures) -> u64 {
 	const HTLC_TIMEOUT_TX_WEIGHT: u64 = 663;
 	const HTLC_TIMEOUT_ANCHOR_TX_WEIGHT: u64 = 666;
-	if channel_type_features.supports_anchors_zero_fee_htlc_tx() { HTLC_TIMEOUT_ANCHOR_TX_WEIGHT } else { HTLC_TIMEOUT_TX_WEIGHT }
+	let base = if channel_type_features.supports_anchors_zero_fee_htlc_tx() { HTLC_TIMEOUT_ANCHOR_TX_WEIGHT } else { HTLC_TIMEOUT_TX_WEIGHT };
+	base + if rgb_htlc_anchor_applies(channel_type_features) { COMMITMENT_TX_RGB_OPRET_WEIGHT } else { 0 }
+		+ asset_htlc_anchor_output_weight(channel_type_features)
+}
+
+fn asset_htlc_anchor_output_weight(channel_type_features: &ChannelTypeFeatures) -> u64 {
+	if channel_type_features.supports_asset_channel() {
+		(8 + 1 + 4) * WITNESS_SCALE_FACTOR as u64
+	} else {
+		0
+	}
 }
 
 /// Gets the weight of a single input-output pair in externally funded HTLC-timeout transactions
@@ -276,11 +293,110 @@ const COMMITMENT_TX_WEIGHT_PER_HTLC: u64 = 172;
 #[cfg(any(test, feature = "_test_utils"))]
 pub const COMMITMENT_TX_WEIGHT_PER_HTLC: u64 = 172;
 
+/// Additional commitment weight for the RGB output.
+pub const COMMITMENT_TX_RGB_OPRET_WEIGHT: u64 = 172;
+
+/// Whether this HTLC transaction needs an RGB anchor.
+pub fn rgb_htlc_anchor_applies(channel_type_features: &ChannelTypeFeatures) -> bool {
+	channel_type_features.supports_rgb_channel()
+		&& !channel_type_features.supports_anchors_zero_fee_htlc_tx()
+		&& !channel_type_features.supports_anchor_zero_fee_commitments()
+}
+
 #[rustfmt::skip]
 pub(crate) fn commitment_tx_base_weight(channel_type_features: &ChannelTypeFeatures) -> u64 {
 	const COMMITMENT_TX_BASE_WEIGHT: u64 = 724;
 	const COMMITMENT_TX_BASE_ANCHOR_WEIGHT: u64 = 1124;
-	if channel_type_features.supports_anchors_zero_fee_htlc_tx() { COMMITMENT_TX_BASE_ANCHOR_WEIGHT } else { COMMITMENT_TX_BASE_WEIGHT }
+	let base = if channel_type_features.supports_anchors_zero_fee_htlc_tx() { COMMITMENT_TX_BASE_ANCHOR_WEIGHT } else { COMMITMENT_TX_BASE_WEIGHT };
+	base + if channel_type_features.supports_rgb_channel() { COMMITMENT_TX_RGB_OPRET_WEIGHT } else { 0 }
+}
+
+pub(crate) enum RgbAnchorRequest<'a> {
+	Compute { anchor: Option<&'a dyn RgbCommitmentAnchor>, commitment_number: u64 },
+	#[allow(unused)]
+	Reproduce(Option<[u8; 32]>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NonHtlcOutputRole {
+	ToBroadcaster,
+	ToCountersignatory,
+	Other,
+}
+
+/// Supplies anchors for RGB commitments and their HTLCs.
+pub trait RgbCommitmentAnchor {
+	/// Returns the commitment anchor.
+	fn anchor(
+		&self, commitment_number: u64, commitment: &Transaction, balances: &RgbBalanceOutputs,
+		nondust_htlcs: &[HTLCOutputInCommitment],
+	) -> Option<[u8; 32]>;
+
+	/// Returns the HTLC transaction anchor.
+	fn htlc_anchor(
+		&self, commitment_number: u64, htlc_transaction: &Transaction,
+		htlc: &HTLCOutputInCommitment,
+	) -> Option<[u8; 32]>;
+}
+
+/// Builds the RGB OP_RETURN output.
+pub fn build_rgb_opret_output(rgb_commitment: &[u8; 32]) -> TxOut {
+	TxOut { script_pubkey: ScriptBuf::new_op_return(rgb_commitment), value: Amount::ZERO }
+}
+
+/// Builds the zero-value asset anchor output.
+pub fn build_asset_anchor_output(anchor: &Script) -> TxOut {
+	TxOut { script_pubkey: anchor.to_owned(), value: Amount::ZERO }
+}
+
+/// Inputs for an asset commitment anchor.
+pub struct AssetCommitmentRequest<'a> {
+	/// Descending commitment number.
+	pub commitment_number: u64,
+	/// Negotiated asset terms.
+	pub asset_open: &'a AssetChannelOpen,
+	/// Whether the commitment belongs to the peer.
+	pub for_counterparty: bool,
+	/// Unsigned commitment before anchoring.
+	pub commitment: &'a Transaction,
+	/// Balance output positions.
+	pub balances: &'a RgbBalanceOutputs,
+	/// Non-dust HTLCs in output order.
+	pub nondust_htlcs: &'a [HTLCOutputInCommitment],
+	/// Broadcaster balance in asset units.
+	pub broadcaster_asset_amount: u64,
+	/// Countersignatory balance in asset units.
+	pub countersignatory_asset_amount: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AssetCommitmentInput<'a> {
+	pub(crate) signer: &'a dyn ChannelSigner,
+	pub(crate) asset_open: &'a AssetChannelOpen,
+	pub(crate) broadcaster_amount: u64,
+	pub(crate) countersignatory_amount: u64,
+}
+
+/// Inputs for an asset closing anchor.
+pub struct AssetClosingRequest<'a> {
+	/// Negotiated asset terms.
+	pub asset_open: &'a AssetChannelOpen,
+	/// Unsigned close before anchoring.
+	pub closing: &'a Transaction,
+	/// Closing balance output positions.
+	pub outputs: &'a RgbClosingOutputs,
+	/// Holder balance in asset units.
+	pub holder_asset_amount: u64,
+	/// Peer balance in asset units.
+	pub counterparty_asset_amount: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AssetClosingInput<'a> {
+	pub(crate) signer: &'a dyn ChannelSigner,
+	pub(crate) asset_open: &'a AssetChannelOpen,
+	pub(crate) holder_amount: u64,
+	pub(crate) counterparty_amount: u64,
 }
 
 /// Get the fee cost of a commitment tx with a given number of HTLC outputs.
@@ -351,48 +467,81 @@ pub fn build_commitment_secret(commitment_seed: &[u8; 32], idx: u64) -> [u8; 32]
 	res
 }
 
-/// Build a closing transaction
-#[rustfmt::skip]
-pub fn build_closing_transaction(to_holder_value_sat: Amount, to_counterparty_value_sat: Amount, to_holder_script: ScriptBuf, to_counterparty_script: ScriptBuf, funding_outpoint: OutPoint) -> Transaction {
-	let txins = {
-		let ins: Vec<TxIn> = vec![TxIn {
-			previous_output: funding_outpoint,
-			script_sig: ScriptBuf::new(),
-			sequence: Sequence::MAX,
-			witness: Witness::new(),
-		}];
-		ins
-	};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Output positions for a cooperative close.
+pub struct RgbClosingOutputs {
+	/// Anchor output index.
+	pub anchor: u32,
+	/// Holder output index.
+	pub to_holder: Option<u32>,
+	/// Peer output index.
+	pub to_counterparty: Option<u32>,
+}
 
-	let mut txouts: Vec<(TxOut, ())> = Vec::new();
+/// Supplies a cooperative close anchor.
+pub trait RgbClosingAnchor {
+	/// Returns the closing anchor if available.
+	fn anchor(&self, closing: &Transaction, outputs: &RgbClosingOutputs) -> Option<[u8; 32]>;
+}
+
+#[rustfmt::skip]
+fn build_closing_outputs(to_holder_value_sat: Amount, to_counterparty_value_sat: Amount, to_holder_script: ScriptBuf, to_counterparty_script: ScriptBuf, anchored: bool) -> (Vec<TxOut>, RgbClosingOutputs) {
+	let mut txouts: Vec<(TxOut, bool)> = Vec::new();
 
 	if to_counterparty_value_sat > Amount::ZERO {
 		txouts.push((TxOut {
 			script_pubkey: to_counterparty_script,
 			value: to_counterparty_value_sat
-		}, ()));
+		}, false));
 	}
 
 	if to_holder_value_sat > Amount::ZERO {
 		txouts.push((TxOut {
 			script_pubkey: to_holder_script,
 			value: to_holder_value_sat
-		}, ()));
+		}, true));
 	}
 
 	transaction_utils::sort_outputs(&mut txouts, |_, _| { cmp::Ordering::Equal }); // Ordering doesnt matter if they used our pubkey...
 
+	let offset = if anchored { 1 } else { 0 };
+	let mut placed = RgbClosingOutputs { anchor: 0, to_holder: None, to_counterparty: None };
 	let mut outputs: Vec<TxOut> = Vec::new();
-	for out in txouts.drain(..) {
-		outputs.push(out.0);
+	for (index, (out, is_holder)) in txouts.drain(..).enumerate() {
+		let index = index as u32 + offset;
+		if is_holder {
+			placed.to_holder = Some(index);
+		} else {
+			placed.to_counterparty = Some(index);
+		}
+		outputs.push(out);
 	}
 
+	(outputs, placed)
+}
+
+fn make_closing_transaction(funding_outpoint: OutPoint, mut outputs: Vec<TxOut>, rgb_commitment: Option<[u8; 32]>) -> Transaction {
+	if let Some(commitment) = rgb_commitment.as_ref() {
+		outputs.insert(0, build_rgb_opret_output(commitment));
+	}
 	Transaction {
 		version: Version::TWO,
 		lock_time: LockTime::ZERO,
-		input: txins,
+		input: vec![TxIn {
+			previous_output: funding_outpoint,
+			script_sig: ScriptBuf::new(),
+			sequence: Sequence::MAX,
+			witness: Witness::new(),
+		}],
 		output: outputs,
 	}
+}
+
+#[rustfmt::skip]
+/// Builds a cooperative closing transaction.
+pub fn build_closing_transaction(to_holder_value_sat: Amount, to_counterparty_value_sat: Amount, to_holder_script: ScriptBuf, to_counterparty_script: ScriptBuf, funding_outpoint: OutPoint, rgb_commitment: Option<[u8; 32]>) -> Transaction {
+	let (outputs, _) = build_closing_outputs(to_holder_value_sat, to_counterparty_value_sat, to_holder_script, to_counterparty_script, rgb_commitment.is_some());
+	make_closing_transaction(funding_outpoint, outputs, rgb_commitment)
 }
 
 /// Implements the per-commitment secret storage scheme from
@@ -714,6 +863,10 @@ pub struct HTLCOutputInCommitment {
 	pub amount_msat: u64,
 	/// The CLTV lock-time at which this HTLC expires.
 	pub cltv_expiry: u32,
+	/// RGB units carried by the HTLC.
+	pub rgb_amount: Option<u64>,
+	/// Asset units carried by the HTLC.
+	pub asset_amount: Option<u64>,
 	/// The hash of the preimage which unlocks this HTLC.
 	pub payment_hash: PaymentHash,
 	/// The position within the commitment transactions' outputs. This may be None if the value is
@@ -737,6 +890,7 @@ impl HTLCOutputInCommitment {
 			&& self.amount_msat == other.amount_msat
 			&& self.cltv_expiry == other.cltv_expiry
 			&& self.payment_hash == other.payment_hash
+			&& self.asset_amount == other.asset_amount
 	}
 }
 
@@ -746,6 +900,8 @@ impl_writeable_tlv_based!(HTLCOutputInCommitment, {
 	(4, cltv_expiry, required),
 	(6, payment_hash, required),
 	(8, transaction_output_index, option),
+	(827167, rgb_amount, option),
+	(827175, asset_amount, option),
 });
 
 #[inline]
@@ -866,10 +1022,36 @@ pub fn build_htlc_transaction(
 	commitment_txid: &Txid, feerate_per_kw: u32, contest_delay: u16, htlc: &HTLCOutputInCommitment,
 	channel_type_features: &ChannelTypeFeatures,
 	broadcaster_delayed_payment_key: &DelayedPaymentKey, revocation_key: &RevocationKey,
+	rgb_anchor: Option<&[u8; 32]>,
+) -> Transaction {
+	debug_assert_eq!(
+		rgb_anchor.is_some(),
+		rgb_htlc_anchor_applies(channel_type_features),
+		"an HTLC transaction carries an anchor exactly where one would be signed and broadcast"
+	);
+	let mut transaction = build_bare_htlc_transaction(
+		commitment_txid,
+		feerate_per_kw,
+		contest_delay,
+		htlc,
+		channel_type_features,
+		broadcaster_delayed_payment_key,
+		revocation_key,
+	);
+	if let Some(anchor) = rgb_anchor {
+		transaction.output.push(build_rgb_opret_output(anchor));
+	}
+	transaction
+}
+
+pub(crate) fn build_bare_htlc_transaction(
+	commitment_txid: &Txid, feerate_per_kw: u32, contest_delay: u16, htlc: &HTLCOutputInCommitment,
+	channel_type_features: &ChannelTypeFeatures,
+	broadcaster_delayed_payment_key: &DelayedPaymentKey, revocation_key: &RevocationKey,
 ) -> Transaction {
 	let txins = vec![build_htlc_input(commitment_txid, htlc, channel_type_features)];
 
-	let txouts: Vec<TxOut> = vec![build_htlc_output(
+	let mut txouts: Vec<TxOut> = vec![build_htlc_output(
 		feerate_per_kw,
 		contest_delay,
 		htlc,
@@ -877,6 +1059,9 @@ pub fn build_htlc_transaction(
 		broadcaster_delayed_payment_key,
 		revocation_key,
 	)];
+	if channel_type_features.supports_asset_channel() {
+		txouts.push(asset_htlc_anchor_output());
+	}
 
 	let version = if channel_type_features.supports_anchor_zero_fee_commitments() {
 		Version::non_standard(3)
@@ -884,11 +1069,42 @@ pub fn build_htlc_transaction(
 		Version::TWO
 	};
 
-	Transaction {
+	let transaction = Transaction {
 		version,
 		lock_time: LockTime::from_consensus(if htlc.offered { htlc.cltv_expiry } else { 0 }),
 		input: txins,
 		output: txouts,
+	};
+	debug_assert!(
+		!channel_type_features.supports_asset_channel()
+			|| is_asset_htlc_transaction(&transaction, htlc.to_bitcoin_amount()),
+		"an asset channel's HTLC transaction is v3, pays no fee and ends in its P2A"
+	);
+	transaction
+}
+
+fn asset_htlc_anchor_output() -> TxOut {
+	TxOut { script_pubkey: shared_anchor_script_pubkey(), value: Amount::ZERO }
+}
+
+pub(crate) fn is_asset_htlc_transaction(htlc_tx: &Transaction, htlc_amount: Amount) -> bool {
+	htlc_tx.version == Version::non_standard(3)
+		&& htlc_tx.input.len() == 1
+		&& htlc_tx.output.len() == 2
+		&& htlc_tx.output[0].value == htlc_amount
+		&& htlc_tx.output[1] == asset_htlc_anchor_output()
+}
+
+/// Returns the sighash type for the peer's HTLC signature.
+pub fn htlc_tx_sighash_type(channel_type_features: &ChannelTypeFeatures) -> EcdsaSighashType {
+	if channel_type_features.supports_asset_channel() {
+		EcdsaSighashType::All
+	} else if channel_type_features.supports_anchors_zero_fee_htlc_tx()
+		|| channel_type_features.supports_anchor_zero_fee_commitments()
+	{
+		EcdsaSighashType::SinglePlusAnyoneCanPay
+	} else {
+		EcdsaSighashType::All
 	}
 }
 
@@ -933,13 +1149,7 @@ pub fn build_htlc_input_witness(
 	local_sig: &Signature, remote_sig: &Signature, preimage: &Option<PaymentPreimage>,
 	redeem_script: &Script, channel_type_features: &ChannelTypeFeatures,
 ) -> Witness {
-	let remote_sighash_type = if channel_type_features.supports_anchors_zero_fee_htlc_tx()
-		|| channel_type_features.supports_anchor_zero_fee_commitments()
-	{
-		EcdsaSighashType::SinglePlusAnyoneCanPay
-	} else {
-		EcdsaSighashType::All
-	};
+	let remote_sighash_type = htlc_tx_sighash_type(channel_type_features);
 
 	let mut witness = Witness::new();
 	// First push the multisig dummy, note that due to BIP147 (NULLDUMMY) it must be a zero-length element.
@@ -1374,7 +1584,7 @@ impl HolderCommitmentTransaction {
 		for _ in 0..nondust_htlcs.len() {
 			counterparty_htlc_sigs.push(dummy_sig);
 		}
-		let inner = CommitmentTransaction::new(0, &dummy_key, 0, 0, 0, nondust_htlcs, &channel_parameters.as_counterparty_broadcastable(), &secp_ctx);
+		let inner = CommitmentTransaction::new(0, &dummy_key, 0, 0, 0, nondust_htlcs, &channel_parameters.as_counterparty_broadcastable(), None, &secp_ctx);
 		HolderCommitmentTransaction {
 			inner,
 			counterparty_sig: dummy_sig,
@@ -1474,6 +1684,8 @@ pub struct ClosingTransaction {
 	to_counterparty_value_sat: Amount,
 	to_holder_script: ScriptBuf,
 	to_counterparty_script: ScriptBuf,
+	rgb_commitment: Option<[u8; 32]>,
+	asset_anchor: Option<ScriptBuf>,
 	built: Transaction,
 }
 
@@ -1486,19 +1698,51 @@ impl ClosingTransaction {
 		to_holder_script: ScriptBuf,
 		to_counterparty_script: ScriptBuf,
 		funding_outpoint: OutPoint,
+		rgb: Option<&dyn RgbClosingAnchor>,
+	) -> Self {
+		Self::new_anchored(to_holder_value_sat, to_counterparty_value_sat, to_holder_script, to_counterparty_script, funding_outpoint, rgb, None)
+	}
+
+	#[rustfmt::skip]
+	pub(crate) fn new_anchored(
+		to_holder_value_sat: u64,
+		to_counterparty_value_sat: u64,
+		to_holder_script: ScriptBuf,
+		to_counterparty_script: ScriptBuf,
+		funding_outpoint: OutPoint,
+		rgb: Option<&dyn RgbClosingAnchor>,
+		asset: Option<AssetClosingInput<'_>>,
 	) -> Self {
 		let to_holder_value_sat = Amount::from_sat(to_holder_value_sat);
 		let to_counterparty_value_sat = Amount::from_sat(to_counterparty_value_sat);
-		let built = build_closing_transaction(
+		let (outputs, placed) = build_closing_outputs(
 			to_holder_value_sat, to_counterparty_value_sat,
-			to_holder_script.clone(), to_counterparty_script.clone(),
-			funding_outpoint
+			to_holder_script.clone(), to_counterparty_script.clone(), rgb.is_some(),
 		);
+		let rgb_commitment = rgb.and_then(|anchor| {
+			let unanchored = make_closing_transaction(funding_outpoint, outputs.clone(), None);
+			anchor.anchor(&unanchored, &placed)
+		});
+		let asset_anchor = asset.and_then(|asset| {
+			let unanchored = make_closing_transaction(funding_outpoint, outputs.clone(), None);
+			let placed = RgbClosingOutputs { anchor: outputs.len() as u32, ..placed };
+			asset.signer.asset_closing_anchor(&AssetClosingRequest {
+				asset_open: asset.asset_open,
+				closing: &unanchored,
+				outputs: &placed,
+				holder_asset_amount: asset.holder_amount,
+				counterparty_asset_amount: asset.counterparty_amount,
+			})
+		});
+		let mut built = make_closing_transaction(funding_outpoint, outputs, rgb_commitment);
+		built.output.extend(asset_anchor.as_deref().map(build_asset_anchor_output));
 		ClosingTransaction {
 			to_holder_value_sat,
 			to_counterparty_value_sat,
 			to_holder_script,
 			to_counterparty_script,
+			rgb_commitment,
+			asset_anchor,
 			built
 		}
 	}
@@ -1521,11 +1765,12 @@ impl ClosingTransaction {
 	/// or using the built transaction.
 	#[rustfmt::skip]
 	pub fn verify(&self, funding_outpoint: OutPoint) -> Result<TrustedClosingTransaction<'_>, ()> {
-		let built = build_closing_transaction(
+		let mut built = build_closing_transaction(
 			self.to_holder_value_sat, self.to_counterparty_value_sat,
 			self.to_holder_script.clone(), self.to_counterparty_script.clone(),
-			funding_outpoint
+			funding_outpoint, self.rgb_commitment
 		);
+		built.output.extend(self.asset_anchor.as_deref().map(build_asset_anchor_output));
 		if self.built != built {
 			return Err(())
 		}
@@ -1550,6 +1795,16 @@ impl ClosingTransaction {
 	/// The destination of the counterparty's output
 	pub fn to_counterparty_script(&self) -> &Script {
 		&self.to_counterparty_script
+	}
+
+	/// Returns the RGB commitment if present.
+	pub fn rgb_commitment(&self) -> Option<[u8; 32]> {
+		self.rgb_commitment
+	}
+
+	/// Returns the asset anchor script if present.
+	pub fn asset_anchor(&self) -> Option<&ScriptBuf> {
+		self.asset_anchor.as_ref()
 	}
 }
 
@@ -1618,6 +1873,9 @@ pub struct CommitmentTransaction {
 	keys: TxCreationKeys,
 	// For access to the pre-built transaction, see doc for trust()
 	built: BuiltCommitmentTransaction,
+	rgb_commitment: Option<[u8; 32]>,
+	rgb_htlc_anchors: Vec<[u8; 32]>,
+	asset_anchor: Option<ScriptBuf>,
 }
 
 impl Eq for CommitmentTransaction {}
@@ -1630,6 +1888,9 @@ impl PartialEq for CommitmentTransaction {
 			self.feerate_per_kw == o.feerate_per_kw &&
 			self.nondust_htlcs == o.nondust_htlcs &&
 			self.channel_type_features == o.channel_type_features &&
+			self.rgb_commitment == o.rgb_commitment &&
+			self.rgb_htlc_anchors == o.rgb_htlc_anchors &&
+			self.asset_anchor == o.asset_anchor &&
 			self.keys == o.keys;
 		if eq {
 			debug_assert_eq!(self.built.transaction, o.built.transaction);
@@ -1654,6 +1915,9 @@ impl Writeable for CommitmentTransaction {
 			(12, self.nondust_htlcs, required_vec),
 			(14, legacy_deserialization_prevention_marker, option),
 			(15, self.channel_type_features, required),
+			(827167, self.rgb_commitment, option),
+			(827173, self.rgb_htlc_anchors, optional_vec),
+			(827175, self.asset_anchor, option),
 		});
 		Ok(())
 	}
@@ -1673,6 +1937,9 @@ impl Readable for CommitmentTransaction {
 			(12, nondust_htlcs, required_vec),
 			(14, _legacy_deserialization_prevention_marker, (option, explicit_type: ())),
 			(15, channel_type_features, option),
+			(827167, rgb_commitment, option),
+			(827173, rgb_htlc_anchors, optional_vec),
+			(827175, asset_anchor, option),
 		});
 
 		let mut additional_features = ChannelTypeFeatures::empty();
@@ -1688,7 +1955,10 @@ impl Readable for CommitmentTransaction {
 			keys: keys.0.unwrap(),
 			built: built.0.unwrap(),
 			nondust_htlcs,
-			channel_type_features: channel_type_features.unwrap_or(ChannelTypeFeatures::only_static_remote_key())
+			channel_type_features: channel_type_features.unwrap_or(ChannelTypeFeatures::only_static_remote_key()),
+			rgb_commitment,
+			rgb_htlc_anchors: rgb_htlc_anchors.unwrap_or_default(),
+			asset_anchor,
 		})
 	}
 }
@@ -1700,7 +1970,22 @@ impl CommitmentTransaction {
 	/// The broadcaster and countersignatory amounts MUST be either 0 or above dust. If the amount
 	/// is 0, the corresponding output will be omitted from the transaction.
 	#[rustfmt::skip]
-	pub fn new(commitment_number: u64, per_commitment_point: &PublicKey, to_broadcaster_value_sat: u64, to_countersignatory_value_sat: u64, feerate_per_kw: u32, mut nondust_htlcs: Vec<HTLCOutputInCommitment>, channel_parameters: &DirectedChannelTransactionParameters, secp_ctx: &Secp256k1<secp256k1::All>) -> CommitmentTransaction {
+	pub fn new(commitment_number: u64, per_commitment_point: &PublicKey, to_broadcaster_value_sat: u64, to_countersignatory_value_sat: u64, feerate_per_kw: u32, nondust_htlcs: Vec<HTLCOutputInCommitment>, channel_parameters: &DirectedChannelTransactionParameters, rgb: Option<&dyn RgbCommitmentAnchor>, secp_ctx: &Secp256k1<secp256k1::All>) -> CommitmentTransaction {
+		Self::new_anchored(commitment_number, per_commitment_point, to_broadcaster_value_sat, to_countersignatory_value_sat, feerate_per_kw, nondust_htlcs, channel_parameters, rgb, None, secp_ctx)
+	}
+
+	#[rustfmt::skip]
+	pub(crate) fn new_anchored(commitment_number: u64, per_commitment_point: &PublicKey, to_broadcaster_value_sat: u64, to_countersignatory_value_sat: u64, feerate_per_kw: u32, mut nondust_htlcs: Vec<HTLCOutputInCommitment>, channel_parameters: &DirectedChannelTransactionParameters, rgb: Option<&dyn RgbCommitmentAnchor>, asset: Option<AssetCommitmentInput<'_>>, secp_ctx: &Secp256k1<secp256k1::All>) -> CommitmentTransaction {
+		debug_assert_eq!(
+			rgb.is_some(),
+			channel_parameters.channel_type_features().supports_rgb_channel(),
+			"an RGB channel needs an RGB anchor in every commitment, and no other channel may have one"
+		);
+		debug_assert_eq!(
+			asset.is_some(),
+			channel_parameters.channel_type_features().supports_asset_channel(),
+			"an asset channel asks for an anchor in every commitment, and no other channel may"
+		);
 		let to_broadcaster_value_sat = Amount::from_sat(to_broadcaster_value_sat);
 		let to_countersignatory_value_sat = Amount::from_sat(to_countersignatory_value_sat);
 		let keys = TxCreationKeys::from_channel_static_keys(per_commitment_point, channel_parameters.broadcaster_pubkeys(), channel_parameters.countersignatory_pubkeys(), secp_ctx);
@@ -1708,11 +1993,53 @@ impl CommitmentTransaction {
 		// Build and sort the outputs of the transaction.
 		// Also sort the HTLC output data in `nondust_htlcs` in the same order, and populate the
 		// transaction output indices therein.
-		let outputs = Self::build_outputs_and_htlcs(&keys, to_broadcaster_value_sat, to_countersignatory_value_sat, &mut nondust_htlcs, channel_parameters);
+		let (mut outputs, rgb_commitment, balances) = Self::build_outputs_and_htlcs(&keys, to_broadcaster_value_sat, to_countersignatory_value_sat, &mut nondust_htlcs, channel_parameters, RgbAnchorRequest::Compute { anchor: rgb, commitment_number });
 
 		let (obscured_commitment_transaction_number, txins) = Self::build_inputs(commitment_number, channel_parameters);
+		let asset_anchor = asset.and_then(|asset| {
+			let commitment = Self::make_transaction(obscured_commitment_transaction_number, txins.clone(), outputs.clone(), channel_parameters);
+			asset.signer.asset_commitment_anchor(&AssetCommitmentRequest {
+				commitment_number,
+				asset_open: asset.asset_open,
+				for_counterparty: !channel_parameters.holder_is_broadcaster,
+				commitment: &commitment,
+				balances: &balances,
+				nondust_htlcs: &nondust_htlcs,
+				broadcaster_asset_amount: asset.broadcaster_amount,
+				countersignatory_asset_amount: asset.countersignatory_amount,
+			})
+		});
+		outputs.extend(asset_anchor.as_deref().map(build_asset_anchor_output));
 		let transaction = Self::make_transaction(obscured_commitment_transaction_number, txins, outputs, channel_parameters);
 		let txid = transaction.compute_txid();
+
+		let rgb_htlc_anchors = rgb
+			.filter(|_| rgb_htlc_anchor_applies(channel_parameters.channel_type_features()))
+			.map(|anchor| {
+				nondust_htlcs
+					.iter()
+					.map(|htlc| {
+						let bare = build_bare_htlc_transaction(
+							&txid, feerate_per_kw, channel_parameters.contest_delay(), htlc,
+							channel_parameters.channel_type_features(),
+							&keys.broadcaster_delayed_payment_key, &keys.revocation_key,
+						);
+						anchor.htlc_anchor(commitment_number, &bare, htlc)
+					})
+					.collect::<Option<Vec<_>>>()
+					.unwrap_or_default()
+			})
+			.unwrap_or_default();
+		debug_assert_eq!(
+			rgb_htlc_anchors.len(),
+			if rgb.is_some() && rgb_htlc_anchor_applies(channel_parameters.channel_type_features()) {
+				nondust_htlcs.len()
+			} else {
+				0
+			},
+			"every non-dust HTLC that carries an anchor needs its own"
+		);
+
 		CommitmentTransaction {
 			commitment_number,
 			to_broadcaster_value_sat,
@@ -1726,7 +2053,20 @@ impl CommitmentTransaction {
 				transaction,
 				txid
 			},
+			rgb_commitment,
+			rgb_htlc_anchors,
+			asset_anchor,
 		}
+	}
+
+	/// Returns the asset anchor script if present.
+	pub fn asset_anchor(&self) -> Option<&ScriptBuf> {
+		self.asset_anchor.as_ref()
+	}
+
+	/// Returns the RGB anchor for this HTLC spend.
+	pub fn rgb_htlc_anchor(&self, index: usize) -> Option<&[u8; 32]> {
+		self.rgb_htlc_anchors.get(index)
 	}
 
 	/// Use non-zero fee anchors
@@ -1738,7 +2078,6 @@ impl CommitmentTransaction {
 	}
 
 	// A helper function that checks if the HTLC to the left of the HTLC at i is greater than itself,
-	// first by value, then by script pubkey, then by cltv expiry.
 	//
 	// It does so by reading both a vector of `TxOut` and a vector of `HTLCOutputInCommitment`.
 	//
@@ -1755,6 +2094,7 @@ impl CommitmentTransaction {
 			// here for fuzzing mode (otherwise at least chanmon_fail_consistency
 			// may fail)!
 			.then(nondust_htlcs[i - 1].payment_hash.cmp(&nondust_htlcs[i].payment_hash))
+			.then(nondust_htlcs[i - 1].asset_amount.cmp(&nondust_htlcs[i].asset_amount))
 			.is_gt()
 	}
 
@@ -1773,8 +2113,7 @@ impl CommitmentTransaction {
 			return Err(())
 		}
 
-		// Then insert the max-4 non-htlc outputs, ordered by value, then by script pubkey
-		let insert_non_htlc_output = |non_htlc_output: TxOut| {
+		let insert_non_htlc_output = |non_htlc_output: TxOut, _role: NonHtlcOutputRole| {
 			let idx = match outputs.binary_search_by(|output| output.value.cmp(&non_htlc_output.value).then(output.script_pubkey.cmp(&non_htlc_output.script_pubkey))) {
 				// For non-HTLC outputs, if they're copying our SPK we don't really care if we
 				// close the channel due to mismatches - they're doing something dumb
@@ -1792,6 +2131,11 @@ impl CommitmentTransaction {
 			nondust_htlcs_value_sum_sat,
 			insert_non_htlc_output
 		);
+
+		if let Some(rgb_commitment) = self.rgb_commitment.as_ref() {
+			outputs.push(build_rgb_opret_output(rgb_commitment));
+		}
+		outputs.extend(self.asset_anchor.as_deref().map(build_asset_anchor_output));
 
 		let transaction = Self::make_transaction(obscured_commitment_transaction_number, txins, outputs, channel_parameters);
 		let txid = transaction.compute_txid();
@@ -1818,13 +2162,14 @@ impl CommitmentTransaction {
 	}
 
 	#[rustfmt::skip]
-	fn build_outputs_and_htlcs(
+	pub(crate) fn build_outputs_and_htlcs(
 		keys: &TxCreationKeys,
 		to_broadcaster_value_sat: Amount,
 		to_countersignatory_value_sat: Amount,
 		nondust_htlcs: &mut Vec<HTLCOutputInCommitment>,
-		channel_parameters: &DirectedChannelTransactionParameters
-	) -> Vec<TxOut> {
+		channel_parameters: &DirectedChannelTransactionParameters,
+		rgb: RgbAnchorRequest<'_>,
+	) -> (Vec<TxOut>, Option<[u8; 32]>, RgbBalanceOutputs) {
 		// First build and sort the HTLC outputs.
 		// Also sort the HTLC output data in `nondust_htlcs` in the same order.
 		let mut outputs = Self::build_sorted_htlc_outputs(keys, nondust_htlcs, channel_parameters.channel_type_features());
@@ -1838,8 +2183,10 @@ impl CommitmentTransaction {
 			.enumerate()
 			.for_each(|(i, htlc)| htlc.transaction_output_index = Some(i as u32));
 
+		let mut balances = RgbBalanceOutputs { to_broadcaster: None, to_countersignatory: None };
+
 		// Then insert the max-4 non-htlc outputs, ordered by value, then by script pubkey
-		let insert_non_htlc_output = |non_htlc_output: TxOut| {
+		let insert_non_htlc_output = |non_htlc_output: TxOut, role: NonHtlcOutputRole| {
 			let idx = match outputs.binary_search_by(|output| output.value.cmp(&non_htlc_output.value).then(output.script_pubkey.cmp(&non_htlc_output.script_pubkey))) {
 				// For non-HTLC outputs, if they're copying our SPK we don't really care if we
 				// close the channel due to mismatches - they're doing something dumb
@@ -1859,6 +2206,17 @@ impl CommitmentTransaction {
 					(*i >= idx as u32).then(|| i)
 				})
 				.for_each(|i| *i += 1);
+
+			for placed in [&mut balances.to_broadcaster, &mut balances.to_countersignatory] {
+				if let Some(i) = placed.as_mut() {
+					if *i >= idx as u32 { *i += 1; }
+				}
+			}
+			match role {
+				NonHtlcOutputRole::ToBroadcaster => balances.to_broadcaster = Some(idx as u32),
+				NonHtlcOutputRole::ToCountersignatory => balances.to_countersignatory = Some(idx as u32),
+				NonHtlcOutputRole::Other => {},
+			}
 		};
 
 		Self::insert_non_htlc_outputs(
@@ -1870,7 +2228,20 @@ impl CommitmentTransaction {
 			insert_non_htlc_output
 		);
 
-		outputs
+		let rgb_commitment = match rgb {
+			RgbAnchorRequest::Compute { anchor, commitment_number } => anchor.and_then(|a| {
+				let (obscured, txins) = Self::build_inputs(commitment_number, channel_parameters);
+				let commitment =
+					Self::make_transaction(obscured, txins, outputs.clone(), channel_parameters);
+				a.anchor(commitment_number, &commitment, &balances, nondust_htlcs)
+			}),
+			RgbAnchorRequest::Reproduce(commitment) => commitment,
+		};
+		if let Some(commitment) = rgb_commitment.as_ref() {
+			outputs.push(build_rgb_opret_output(commitment));
+		}
+
+		(outputs, rgb_commitment, balances)
 	}
 
 	#[rustfmt::skip]
@@ -1882,7 +2253,7 @@ impl CommitmentTransaction {
 		nondust_htlcs_value_sum_sat: Amount,
 		mut insert_non_htlc_output: F,
 	) where
-		F: FnMut(TxOut),
+		F: FnMut(TxOut, NonHtlcOutputRole),
 	{
 		let countersignatory_payment_point = &channel_parameters.countersignatory_pubkeys().payment_point;
 		let countersignatory_funding_key = &channel_parameters.countersignatory_pubkeys().funding_pubkey;
@@ -1900,7 +2271,7 @@ impl CommitmentTransaction {
 			insert_non_htlc_output(TxOut {
 				script_pubkey: script,
 				value: to_countersignatory_value_sat,
-			});
+			}, NonHtlcOutputRole::ToCountersignatory);
 		}
 
 		if to_broadcaster_value_sat > Amount::ZERO {
@@ -1912,7 +2283,7 @@ impl CommitmentTransaction {
 			insert_non_htlc_output(TxOut {
 				script_pubkey: redeem_script.to_p2wsh(),
 				value: to_broadcaster_value_sat,
-			});
+			}, NonHtlcOutputRole::ToBroadcaster);
 		}
 
 		if channel_type.supports_anchors_zero_fee_htlc_tx() {
@@ -1921,7 +2292,7 @@ impl CommitmentTransaction {
 				insert_non_htlc_output(TxOut {
 					script_pubkey: anchor_script.to_p2wsh(),
 					value: Amount::from_sat(ANCHOR_OUTPUT_VALUE_SATOSHI),
-				});
+				}, NonHtlcOutputRole::Other);
 			}
 
 			if to_countersignatory_value_sat > Amount::ZERO || tx_has_htlc_outputs {
@@ -1929,7 +2300,7 @@ impl CommitmentTransaction {
 				insert_non_htlc_output(TxOut {
 					script_pubkey: anchor_script.to_p2wsh(),
 					value: Amount::from_sat(ANCHOR_OUTPUT_VALUE_SATOSHI),
-				});
+				}, NonHtlcOutputRole::Other);
 			}
 		}
 
@@ -1940,7 +2311,7 @@ impl CommitmentTransaction {
 				insert_non_htlc_output(TxOut {
 					script_pubkey: shared_anchor_script_pubkey(),
 					value: cmp::min(Amount::from_sat(P2A_MAX_VALUE), trimmed_sum_sat),
-				});
+				}, NonHtlcOutputRole::Other);
 		}
 	}
 
@@ -2148,9 +2519,9 @@ impl<'a> TrustedCommitmentTransaction<'a> {
 		let mut ret = Vec::with_capacity(inner.nondust_htlcs.len());
 		let holder_htlc_key = derive_private_key(secp_ctx, &inner.keys.per_commitment_point, htlc_base_key);
 
-		for this_htlc in inner.nondust_htlcs.iter() {
+		for (index, this_htlc) in inner.nondust_htlcs.iter().enumerate() {
 			assert!(this_htlc.transaction_output_index.is_some());
-			let htlc_tx = build_htlc_transaction(&txid, inner.feerate_per_kw, channel_parameters.contest_delay(), &this_htlc, &self.channel_type_features, &keys.broadcaster_delayed_payment_key, &keys.revocation_key);
+			let htlc_tx = build_htlc_transaction(&txid, inner.feerate_per_kw, channel_parameters.contest_delay(), &this_htlc, &self.channel_type_features, &keys.broadcaster_delayed_payment_key, &keys.revocation_key, inner.rgb_htlc_anchor(index));
 
 			let htlc_redeemscript = get_htlc_redeemscript_with_explicit_keys(&this_htlc, &self.channel_type_features, &keys.broadcaster_htlc_key, &keys.countersignatory_htlc_key, &keys.revocation_key);
 
@@ -2262,9 +2633,12 @@ mod tests {
 		get_htlc_redeemscript, get_keyed_anchor_redeemscript,
 		get_to_countersigner_keyed_anchor_redeemscript, shared_anchor_script_pubkey,
 		BuiltCommitmentTransaction, ChannelTransactionParameters, CommitmentTransaction,
-		CounterpartyChannelTransactionParameters, HTLCOutputInCommitment,
-		TrustedCommitmentTransaction,
+		ClosingTransaction, CounterpartyChannelTransactionParameters, HTLCOutputInCommitment,
+		RgbClosingAnchor, RgbClosingOutputs, RgbCommitmentAnchor, TrustedCommitmentTransaction,
+		AssetClosingInput, AssetCommitmentInput, COMMITMENT_TX_RGB_OPRET_WEIGHT,
 	};
+	use crate::ln::rgb::RgbBalanceOutputs;
+	use bitcoin::transaction::Transaction;
 	use crate::sign::{ChannelSigner, SignerProvider};
 	use crate::types::features::ChannelTypeFeatures;
 	use crate::types::payment::PaymentHash;
@@ -2277,6 +2651,34 @@ mod tests {
 
 	#[allow(unused_imports)]
 	use crate::prelude::*;
+
+	struct RecordingAnchor {
+		commitment: [u8; 32],
+		seen: crate::sync::Mutex<Option<(Transaction, RgbBalanceOutputs)>>,
+	}
+
+	impl RecordingAnchor {
+		fn new(commitment: [u8; 32]) -> Self {
+			Self { commitment, seen: crate::sync::Mutex::new(None) }
+		}
+	}
+
+	impl RgbCommitmentAnchor for RecordingAnchor {
+		fn anchor(
+			&self, _commitment_number: u64, commitment: &Transaction,
+			balances: &RgbBalanceOutputs, _nondust_htlcs: &[HTLCOutputInCommitment],
+		) -> Option<[u8; 32]> {
+			*self.seen.lock().unwrap() = Some((commitment.clone(), *balances));
+			Some(self.commitment)
+		}
+
+		fn htlc_anchor(
+			&self, _commitment_number: u64, _htlc_transaction: &Transaction,
+			_htlc: &HTLCOutputInCommitment,
+		) -> Option<[u8; 32]> {
+			Some(self.commitment)
+		}
+	}
 
 	struct TestCommitmentTxBuilder {
 		commitment_number: u64,
@@ -2325,7 +2727,15 @@ mod tests {
 		fn build(&self, to_broadcaster_sats: u64, to_countersignatory_sats: u64, nondust_htlcs: Vec<HTLCOutputInCommitment>) -> CommitmentTransaction {
 			CommitmentTransaction::new(
 				self.commitment_number, &self.per_commitment_point, to_broadcaster_sats, to_countersignatory_sats, self.feerate_per_kw,
-				nondust_htlcs, &self.channel_parameters.as_holder_broadcastable(), &self.secp_ctx
+				nondust_htlcs, &self.channel_parameters.as_holder_broadcastable(), None, &self.secp_ctx
+			)
+		}
+
+		#[rustfmt::skip]
+		fn build_rgb(&self, to_broadcaster_sats: u64, to_countersignatory_sats: u64, nondust_htlcs: Vec<HTLCOutputInCommitment>, anchor: &dyn RgbCommitmentAnchor) -> CommitmentTransaction {
+			CommitmentTransaction::new(
+				self.commitment_number, &self.per_commitment_point, to_broadcaster_sats, to_countersignatory_sats, self.feerate_per_kw,
+				nondust_htlcs, &self.channel_parameters.as_holder_broadcastable(), Some(anchor), &self.secp_ctx
 			)
 		}
 
@@ -2333,6 +2743,922 @@ mod tests {
 			&self, tx: &'a CommitmentTransaction,
 		) -> Result<TrustedCommitmentTransaction<'a>, ()> {
 			tx.verify(&self.channel_parameters.as_holder_broadcastable(), &self.secp_ctx)
+		}
+	}
+
+	struct AnchoringSigner {
+		commitment: [u8; 32],
+		asked: crate::sync::Mutex<Option<Vec<crate::ln::rgb::RgbOutputAmount>>>,
+	}
+
+	impl ChannelSigner for AnchoringSigner {
+		fn get_per_commitment_point(
+			&self, _idx: u64, _secp_ctx: &Secp256k1<secp256k1::All>,
+		) -> Result<PublicKey, ()> {
+			unimplemented!()
+		}
+		fn release_commitment_secret(&self, _idx: u64) -> Result<[u8; 32], ()> {
+			unimplemented!()
+		}
+		fn validate_holder_commitment(
+			&self, _holder_tx: &crate::ln::chan_utils::HolderCommitmentTransaction,
+			_preimages: Vec<crate::types::payment::PaymentPreimage>,
+		) -> Result<(), ()> {
+			unimplemented!()
+		}
+		fn validate_counterparty_revocation(
+			&self, _idx: u64, _secret: &SecretKey,
+		) -> Result<(), ()> {
+			unimplemented!()
+		}
+		fn pubkeys(&self, _secp_ctx: &Secp256k1<secp256k1::All>) -> ChannelPublicKeys {
+			unimplemented!()
+		}
+		fn new_funding_pubkey(
+			&self, _txid: Txid, _secp_ctx: &Secp256k1<secp256k1::All>,
+		) -> PublicKey {
+			unimplemented!()
+		}
+		fn channel_keys_id(&self) -> [u8; 32] {
+			[0; 32]
+		}
+		fn rgb_commitment_anchor(
+			&self, request: &crate::ln::rgb::RgbCommitmentRequest<'_>,
+		) -> Option<[u8; 32]> {
+			*self.asked.lock().unwrap() = Some(request.outputs.to_vec());
+			Some(self.commitment)
+		}
+	}
+
+	#[test]
+	fn a_channels_rgb_lands_on_the_outputs_that_hold_its_balances() {
+		use crate::ln::rgb::RgbChannelState;
+		use crate::ln::channel::ANCHOR_OUTPUT_VALUE_SATOSHI;
+		use crate::sign::tx_builder::{RgbCommitmentInput, SpecTxBuilder, TxBuilder};
+		use bitcoin::amount::Amount;
+
+		const LOCAL_RGB: u64 = 700;
+		const REMOTE_RGB: u64 = 300;
+		const COMMITMENT: [u8; 32] = [0xab; 32];
+
+		let mut builder = TestCommitmentTxBuilder::new();
+		let mut channel_type = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		channel_type.set_rgb_channel_required();
+		builder.channel_parameters.channel_type_features = channel_type;
+		builder.channel_parameters.channel_value_satoshis = 10_000;
+
+		let signer = AnchoringSigner { commitment: COMMITMENT, asked: crate::sync::Mutex::new(None) };
+		let logger = test_utils::TestLogger::new();
+		let (tx, _stats) = SpecTxBuilder {}.build_commitment_transaction(
+			true,
+			builder.commitment_number,
+			&builder.per_commitment_point,
+			&builder.channel_parameters,
+			&builder.secp_ctx,
+			6_000_000,
+			Vec::new(),
+			builder.feerate_per_kw,
+			330,
+			Some(RgbCommitmentInput {
+				state: RgbChannelState::new(LOCAL_RGB, REMOTE_RGB),
+				signer: &signer,
+			}),
+			&&logger,
+		);
+
+		let outputs = &tx.built.transaction.output;
+		let opret = outputs.last().expect("a commitment has outputs");
+		assert!(opret.script_pubkey.is_op_return(), "the anchor is appended last");
+		assert_eq!(&opret.script_pubkey.as_bytes()[2..], &COMMITMENT[..]);
+
+		let asked = signer.asked.lock().unwrap().clone().expect("the signer was asked");
+		assert_eq!(asked.len(), 2, "two balances, no HTLCs");
+		assert_eq!(asked.iter().map(|o| o.amount).sum::<u64>(), LOCAL_RGB + REMOTE_RGB);
+		for placed in &asked {
+			let output = &outputs[placed.vout as usize];
+			assert!(!output.script_pubkey.is_op_return(), "RGB never sits on the anchor output");
+			assert_ne!(
+				output.value,
+				Amount::from_sat(ANCHOR_OUTPUT_VALUE_SATOSHI),
+				"nor on a keyed anchor, which no one can spend to hold it"
+			);
+		}
+
+		let ours = asked.iter().find(|o| o.amount == LOCAL_RGB).expect("our balance is allocated");
+		let theirs =
+			asked.iter().find(|o| o.amount == REMOTE_RGB).expect("theirs is allocated too");
+		assert!(
+			outputs[ours.vout as usize].value > outputs[theirs.vout as usize].value,
+			"we hold 6,000,000 msat of a 10,000 sat channel, so our output is the larger one"
+		);
+	}
+
+	struct RecordingClosingAnchor {
+		commitment: Option<[u8; 32]>,
+		seen: crate::sync::Mutex<Option<(Transaction, RgbClosingOutputs)>>,
+	}
+
+	impl RecordingClosingAnchor {
+		fn new(commitment: Option<[u8; 32]>) -> Self {
+			Self { commitment, seen: crate::sync::Mutex::new(None) }
+		}
+	}
+
+	impl RgbClosingAnchor for RecordingClosingAnchor {
+		fn anchor(
+			&self, closing: &Transaction, outputs: &RgbClosingOutputs,
+		) -> Option<[u8; 32]> {
+			*self.seen.lock().unwrap() = Some((closing.clone(), *outputs));
+			self.commitment
+		}
+	}
+
+	fn a_closing_outpoint() -> bitcoin::OutPoint {
+		bitcoin::OutPoint {
+			txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([0x3e; 32])),
+			vout: 1,
+		}
+	}
+
+	#[test]
+	fn a_closing_transactions_rgb_opret_is_first_and_the_anchor_never_sees_it() {
+		use bitcoin::amount::Amount;
+		use bitcoin::constants::WITNESS_SCALE_FACTOR;
+
+		const COMMITMENT: [u8; 32] = [0x71; 32];
+		let holder = ScriptBuf::from_bytes([&[0x00u8, 0x14][..], &[0x11; 20][..]].concat());
+		let counterparty = ScriptBuf::from_bytes([&[0x00u8, 0x14][..], &[0x22; 20][..]].concat());
+		let anchor = RecordingClosingAnchor::new(Some(COMMITMENT));
+
+		let closing = ClosingTransaction::new(
+			30_000,
+			70_000,
+			holder.clone(),
+			counterparty.clone(),
+			a_closing_outpoint(),
+			Some(&anchor),
+		);
+
+		let (seen, placed) = anchor.seen.lock().unwrap().clone().expect("the anchor was asked");
+		assert_eq!(seen.output.len(), 2);
+		assert!(seen.output.iter().all(|o| !o.script_pubkey.is_op_return()));
+
+		let built = closing.trust().built_transaction().clone();
+		assert_eq!(built.output.len(), 3);
+		assert_eq!(placed.anchor, 0);
+		assert_eq!(
+			built.output[placed.to_holder.unwrap() as usize].value,
+			Amount::from_sat(30_000)
+		);
+		assert_eq!(
+			built.output[placed.to_counterparty.unwrap() as usize].value,
+			Amount::from_sat(70_000)
+		);
+
+		let opret = built.output.first().unwrap();
+		assert!(opret.script_pubkey.is_op_return());
+		assert_eq!(opret.value, Amount::ZERO);
+		assert_eq!(&opret.script_pubkey.as_bytes()[2..], &COMMITMENT[..]);
+		assert!(built.output[1..].iter().all(|o| o.value > Amount::ZERO));
+		assert!(built.output[1..].iter().all(|o| !o.script_pubkey.is_op_return()));
+		assert_eq!(
+			opret.size() as u64 * WITNESS_SCALE_FACTOR as u64,
+			COMMITMENT_TX_RGB_OPRET_WEIGHT
+		);
+
+		assert_eq!(closing.rgb_commitment(), Some(COMMITMENT));
+		closing.verify(a_closing_outpoint()).expect("the rebuild carries the same anchor");
+
+		let bare = ClosingTransaction::new(
+			30_000,
+			70_000,
+			holder,
+			counterparty,
+			a_closing_outpoint(),
+			None,
+		);
+		assert_eq!(bare.rgb_commitment(), None);
+		assert_eq!(bare.trust().built_transaction().output.len(), 2);
+		assert_ne!(
+			bare.trust().built_transaction().compute_txid(),
+			built.compute_txid()
+		);
+	}
+
+	#[test]
+	fn the_two_sides_of_a_close_see_the_same_outputs_with_their_roles_swapped() {
+		let a_script = ScriptBuf::from_bytes([&[0x00u8, 0x14][..], &[0x11; 20][..]].concat());
+		let b_script = ScriptBuf::from_bytes([&[0x00u8, 0x14][..], &[0x22; 20][..]].concat());
+
+		let from_a = RecordingClosingAnchor::new(Some([0x71; 32]));
+		let a = ClosingTransaction::new(
+			30_000,
+			70_000,
+			a_script.clone(),
+			b_script.clone(),
+			a_closing_outpoint(),
+			Some(&from_a),
+		);
+		let from_b = RecordingClosingAnchor::new(Some([0x71; 32]));
+		let b = ClosingTransaction::new(
+			70_000,
+			30_000,
+			b_script,
+			a_script,
+			a_closing_outpoint(),
+			Some(&from_b),
+		);
+
+		assert_eq!(
+			a.trust().built_transaction().compute_txid(),
+			b.trust().built_transaction().compute_txid()
+		);
+
+		let (_, a_placed) = from_a.seen.lock().unwrap().clone().unwrap();
+		let (_, b_placed) = from_b.seen.lock().unwrap().clone().unwrap();
+		assert_eq!(a_placed.to_holder, b_placed.to_counterparty);
+		assert_eq!(a_placed.to_counterparty, b_placed.to_holder);
+	}
+
+	#[test]
+	fn a_trimmed_balance_is_absent_rather_than_reported_at_index_zero() {
+		use bitcoin::amount::Amount;
+
+		let holder = ScriptBuf::from_bytes([&[0x00u8, 0x14][..], &[0x11; 20][..]].concat());
+		let counterparty = ScriptBuf::from_bytes([&[0x00u8, 0x14][..], &[0x22; 20][..]].concat());
+		let anchor = RecordingClosingAnchor::new(Some([0x71; 32]));
+		let closing = ClosingTransaction::new(
+			0,
+			100_000,
+			holder,
+			counterparty,
+			a_closing_outpoint(),
+			Some(&anchor),
+		);
+		let (seen, placed) = anchor.seen.lock().unwrap().clone().unwrap();
+		assert_eq!(seen.output.len(), 1);
+		assert_eq!(placed.to_holder, None);
+		assert_eq!(placed.to_counterparty, Some(1));
+		let built = closing.trust().built_transaction();
+		assert_eq!(built.output.len(), 2);
+		assert_eq!(built.output[1].value, Amount::from_sat(100_000));
+	}
+
+	#[test]
+	fn an_htlc_anchor_exists_only_where_its_sighash_would_sign_it() {
+		use crate::ln::chan_utils::{
+			htlc_success_tx_weight, htlc_timeout_tx_weight, rgb_htlc_anchor_applies,
+			COMMITMENT_TX_RGB_OPRET_WEIGHT,
+		};
+
+		let mut legacy = ChannelTypeFeatures::only_static_remote_key();
+		legacy.set_rgb_channel_required();
+		assert!(rgb_htlc_anchor_applies(&legacy));
+
+		let mut anchors = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		anchors.set_rgb_channel_required();
+		assert!(!rgb_htlc_anchor_applies(&anchors), "an unsigned anchor must not be built");
+
+		assert!(!rgb_htlc_anchor_applies(&ChannelTypeFeatures::only_static_remote_key()));
+		assert!(!rgb_htlc_anchor_applies(
+			&ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies()
+		));
+
+		let plain_legacy = ChannelTypeFeatures::only_static_remote_key();
+		assert_eq!(
+			htlc_success_tx_weight(&legacy),
+			htlc_success_tx_weight(&plain_legacy) + COMMITMENT_TX_RGB_OPRET_WEIGHT
+		);
+		assert_eq!(
+			htlc_timeout_tx_weight(&legacy),
+			htlc_timeout_tx_weight(&plain_legacy) + COMMITMENT_TX_RGB_OPRET_WEIGHT
+		);
+		let plain_anchors = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		assert_eq!(htlc_success_tx_weight(&anchors), htlc_success_tx_weight(&plain_anchors));
+		assert_eq!(htlc_timeout_tx_weight(&anchors), htlc_timeout_tx_weight(&plain_anchors));
+	}
+
+	#[test]
+	fn rgb_opret_is_last_and_weighs_172() {
+		use crate::ln::chan_utils::{commitment_tx_base_weight, COMMITMENT_TX_RGB_OPRET_WEIGHT};
+		use bitcoin::amount::Amount;
+		use bitcoin::constants::WITNESS_SCALE_FACTOR;
+
+		const COMMITMENT: [u8; 32] = [0xab; 32];
+		let mut builder = TestCommitmentTxBuilder::new();
+		let mut channel_type = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		channel_type.set_rgb_channel_required();
+		builder.channel_parameters.channel_type_features = channel_type.clone();
+
+		let anchor = RecordingAnchor::new(COMMITMENT);
+		let tx = builder.build_rgb(1000, 2000, Vec::new(), &anchor);
+
+		let (seen, balances) = anchor.seen.lock().unwrap().clone().expect("the anchor was asked");
+		assert_eq!(seen.output.len(), 4);
+		assert!(seen.output.iter().all(|o| !o.script_pubkey.is_op_return()));
+		let built = &tx.built.transaction;
+		assert_eq!(seen.input, built.input);
+		assert_eq!(seen.lock_time, built.lock_time);
+		assert_eq!(seen.version, built.version);
+
+		let to_countersignatory = balances.to_countersignatory.expect("2000 sat is above dust");
+		let to_broadcaster = balances.to_broadcaster.expect("1000 sat is above dust");
+		assert_eq!(seen.output[to_countersignatory as usize].value, Amount::from_sat(2000));
+		assert_eq!(seen.output[to_broadcaster as usize].value, Amount::from_sat(1000));
+
+		let outputs = &tx.built.transaction.output;
+
+		assert_eq!(outputs.len(), 5);
+		let opret = outputs.last().unwrap();
+		assert!(opret.script_pubkey.is_op_return());
+		assert_eq!(opret.value, Amount::ZERO);
+		assert_eq!(&opret.script_pubkey.as_bytes()[2..], &COMMITMENT[..]);
+
+		assert!(outputs[..outputs.len() - 1].iter().all(|o| o.value > Amount::ZERO));
+
+		assert_eq!(opret.size() as u64 * WITNESS_SCALE_FACTOR as u64, COMMITMENT_TX_RGB_OPRET_WEIGHT);
+		let btc_type = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		assert_eq!(
+			commitment_tx_base_weight(&channel_type),
+			commitment_tx_base_weight(&btc_type) + COMMITMENT_TX_RGB_OPRET_WEIGHT
+		);
+
+		builder.verify(&tx).unwrap();
+
+		let other = builder.build_rgb(1000, 2000, Vec::new(), &RecordingAnchor::new([0xcd; 32]));
+		assert_ne!(tx.trust().txid(), other.trust().txid());
+		assert_ne!(tx, other);
+	}
+
+	fn asset_anchor_script() -> ScriptBuf {
+		ScriptBuf::from_bytes(vec![0x6a, 0x5d, 0x05, 0x14, 0x01, 0x16, 0x02, 0x00])
+	}
+
+	const ASSET_OPEN: crate::ln::msgs::AssetChannelOpen = crate::ln::msgs::AssetChannelOpen {
+		protocol: crate::ln::msgs::ASSET_PROTOCOL_RUNES,
+		asset_id: [0; 12],
+		funding_asset_amount: 0,
+		carrier_sat: 354,
+	};
+
+	fn asset_channel_type() -> ChannelTypeFeatures {
+		let mut channel_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		channel_type.set_asset_channel_required();
+		channel_type
+	}
+
+	type SeenCommitment = (Transaction, RgbBalanceOutputs, Vec<HTLCOutputInCommitment>);
+
+	struct AssetSigner {
+		anchor: Option<ScriptBuf>,
+		commitment: crate::sync::Mutex<Option<SeenCommitment>>,
+		closing: crate::sync::Mutex<Option<(Transaction, RgbClosingOutputs)>>,
+	}
+
+	impl AssetSigner {
+		fn new(anchor: Option<ScriptBuf>) -> Self {
+			Self {
+				anchor,
+				commitment: crate::sync::Mutex::new(None),
+				closing: crate::sync::Mutex::new(None),
+			}
+		}
+	}
+
+	impl ChannelSigner for AssetSigner {
+		fn get_per_commitment_point(
+			&self, _idx: u64, _secp_ctx: &Secp256k1<secp256k1::All>,
+		) -> Result<PublicKey, ()> {
+			unimplemented!()
+		}
+		fn release_commitment_secret(&self, _idx: u64) -> Result<[u8; 32], ()> {
+			unimplemented!()
+		}
+		fn validate_holder_commitment(
+			&self, _holder_tx: &crate::ln::chan_utils::HolderCommitmentTransaction,
+			_preimages: Vec<crate::types::payment::PaymentPreimage>,
+		) -> Result<(), ()> {
+			unimplemented!()
+		}
+		fn validate_counterparty_revocation(
+			&self, _idx: u64, _secret: &SecretKey,
+		) -> Result<(), ()> {
+			unimplemented!()
+		}
+		fn pubkeys(&self, _secp_ctx: &Secp256k1<secp256k1::All>) -> ChannelPublicKeys {
+			unimplemented!()
+		}
+		fn new_funding_pubkey(
+			&self, _txid: Txid, _secp_ctx: &Secp256k1<secp256k1::All>,
+		) -> PublicKey {
+			unimplemented!()
+		}
+		fn channel_keys_id(&self) -> [u8; 32] {
+			[0; 32]
+		}
+		fn asset_commitment_anchor(
+			&self, request: &crate::ln::chan_utils::AssetCommitmentRequest<'_>,
+		) -> Option<ScriptBuf> {
+			*self.commitment.lock().unwrap() = Some((
+				request.commitment.clone(),
+				*request.balances,
+				request.nondust_htlcs.to_vec(),
+			));
+			self.anchor.clone()
+		}
+		fn asset_closing_anchor(
+			&self, request: &crate::ln::chan_utils::AssetClosingRequest<'_>,
+		) -> Option<ScriptBuf> {
+			*self.closing.lock().unwrap() = Some((request.closing.clone(), *request.outputs));
+			self.anchor.clone()
+		}
+	}
+
+	impl TestCommitmentTxBuilder {
+		#[rustfmt::skip]
+		fn build_asset(&self, to_broadcaster_sats: u64, to_countersignatory_sats: u64, nondust_htlcs: Vec<HTLCOutputInCommitment>, signer: &dyn ChannelSigner) -> CommitmentTransaction {
+			CommitmentTransaction::new_anchored(
+				self.commitment_number, &self.per_commitment_point, to_broadcaster_sats, to_countersignatory_sats, self.feerate_per_kw,
+				nondust_htlcs, &self.channel_parameters.as_holder_broadcastable(), None, Some(AssetCommitmentInput { signer, asset_open: &ASSET_OPEN, broadcaster_amount: 0, countersignatory_amount: 0 }), &self.secp_ctx
+			)
+		}
+	}
+
+	fn asset_builder() -> TestCommitmentTxBuilder {
+		let mut builder = TestCommitmentTxBuilder::new();
+		builder.channel_parameters.channel_type_features = asset_channel_type();
+		builder.feerate_per_kw = 0;
+		builder
+	}
+
+	fn asset_htlc(asset_amount: u64) -> HTLCOutputInCommitment {
+		HTLCOutputInCommitment {
+			offered: true,
+			amount_msat: 546_000,
+			cltv_expiry: 100,
+			payment_hash: PaymentHash([3; 32]),
+			transaction_output_index: None,
+			rgb_amount: None,
+			asset_amount: Some(asset_amount),
+		}
+	}
+
+	#[test]
+	fn an_asset_channels_anchor_is_last_and_reproduced() {
+		use crate::ln::chan_utils::commitment_tx_base_weight;
+		use crate::util::ser::{Readable, Writeable};
+		use bitcoin::amount::Amount;
+
+		let builder = asset_builder();
+		let signer = AssetSigner::new(Some(asset_anchor_script()));
+		let tx = builder.build_asset(1000, 2000, vec![asset_htlc(70)], &signer);
+		let outputs = &tx.built.transaction.output;
+
+		assert_eq!(outputs.len(), 5);
+		assert_eq!(outputs[0].script_pubkey, shared_anchor_script_pubkey());
+		let anchor = outputs.last().unwrap();
+		assert_eq!(anchor.script_pubkey, asset_anchor_script());
+		assert_eq!(anchor.value, Amount::ZERO);
+		assert_eq!(tx.asset_anchor(), Some(&asset_anchor_script()));
+
+		let (seen, balances, htlcs) =
+			signer.commitment.lock().unwrap().clone().expect("the signer was asked");
+		assert_eq!(seen.output[..], outputs[..outputs.len() - 1]);
+		assert_eq!(seen.input, tx.built.transaction.input);
+		assert_eq!(seen.lock_time, tx.built.transaction.lock_time);
+		assert_eq!(seen.version, tx.built.transaction.version);
+		let to_broadcaster = balances.to_broadcaster.expect("1000 sat is above dust");
+		let to_countersignatory = balances.to_countersignatory.expect("2000 sat is above dust");
+		assert_eq!(seen.output[to_broadcaster as usize].value, Amount::from_sat(1000));
+		assert_eq!(seen.output[to_countersignatory as usize].value, Amount::from_sat(2000));
+		assert_eq!(htlcs.len(), 1);
+		assert_eq!(htlcs[0].transaction_output_index, Some(1));
+		assert_eq!(htlcs[0].asset_amount, Some(70));
+
+		assert_eq!(tx.rgb_htlc_anchor(0), None);
+		assert_eq!(
+			commitment_tx_base_weight(&asset_channel_type()),
+			commitment_tx_base_weight(&ChannelTypeFeatures::anchors_zero_fee_commitments())
+		);
+
+		*signer.commitment.lock().unwrap() = None;
+		builder.verify(&tx).unwrap();
+		assert!(signer.commitment.lock().unwrap().is_none(), "a rebuild reproduces");
+
+		let read = CommitmentTransaction::read(&mut crate::io::Cursor::new(tx.encode())).unwrap();
+		assert_eq!(read, tx);
+		builder.verify(&read).unwrap();
+	}
+
+	#[test]
+	fn equal_asset_htlcs_are_ordered_by_asset_amount() {
+		let builder = asset_builder();
+		let signer = AssetSigner::new(Some(asset_anchor_script()));
+		let forward = builder.build_asset(1000, 1000, vec![asset_htlc(9), asset_htlc(4)], &signer);
+		let backward = builder.build_asset(1000, 1000, vec![asset_htlc(4), asset_htlc(9)], &signer);
+		assert_eq!(forward.trust().txid(), backward.trust().txid());
+		assert_eq!(forward, backward);
+		let amounts: Vec<_> =
+			forward.nondust_htlcs().iter().map(|htlc| htlc.asset_amount).collect();
+		assert_eq!(amounts, vec![Some(4), Some(9)]);
+		let indices: Vec<_> =
+			forward.nondust_htlcs().iter().map(|htlc| htlc.transaction_output_index).collect();
+		assert!(indices[0] < indices[1]);
+
+		builder.verify(&forward).unwrap();
+		let mut swapped = forward.clone();
+		swapped.nondust_htlcs[0].asset_amount = Some(9);
+		swapped.nondust_htlcs[1].asset_amount = Some(4);
+		assert!(builder.verify(&swapped).is_err());
+	}
+
+	#[test]
+	fn an_asset_channels_close_is_anchored_last_and_pays_for_its_script() {
+		use crate::ln::chan_utils::build_asset_anchor_output;
+		use bitcoin::amount::Amount;
+
+		let funding_outpoint = bitcoin::OutPoint { txid: Txid::all_zeros(), vout: 0 };
+		let holder_script = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
+		let counterparty_script =
+			ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([1; 20]));
+		let signer = AssetSigner::new(Some(asset_anchor_script()));
+		let closing = ClosingTransaction::new_anchored(
+			1000,
+			2000,
+			holder_script.clone(),
+			counterparty_script.clone(),
+			funding_outpoint,
+			None,
+			Some(AssetClosingInput {
+				signer: &signer,
+				asset_open: &ASSET_OPEN,
+				holder_amount: 0,
+				counterparty_amount: 0,
+			}),
+		);
+		let built = closing.trust().built_transaction().clone();
+
+		assert_eq!(built.output.len(), 3);
+		let anchor = built.output.last().unwrap();
+		assert_eq!(anchor.script_pubkey, asset_anchor_script());
+		assert_eq!(anchor.value, Amount::ZERO);
+		assert_eq!(closing.asset_anchor(), Some(&asset_anchor_script()));
+		assert_eq!(closing.rgb_commitment(), None);
+
+		let (seen, placed) = signer.closing.lock().unwrap().clone().expect("the signer was asked");
+		assert_eq!(seen.output[..], built.output[..2]);
+		assert_eq!(placed.anchor, 2);
+		assert_eq!(built.output[placed.to_holder.unwrap() as usize].script_pubkey, holder_script);
+		assert_eq!(
+			built.output[placed.to_counterparty.unwrap() as usize].script_pubkey,
+			counterparty_script
+		);
+
+		assert!(closing.verify(funding_outpoint).is_ok());
+
+		let bare = ClosingTransaction::new(
+			1000,
+			2000,
+			holder_script,
+			counterparty_script,
+			funding_outpoint,
+			None,
+		);
+		let added = built.weight().to_wu() - bare.trust().built_transaction().weight().to_wu();
+		assert_eq!(added, build_asset_anchor_output(&asset_anchor_script()).size() as u64 * 4);
+		assert_eq!(added, (8 + 1 + asset_anchor_script().len() as u64) * 4);
+	}
+
+	#[test]
+	fn an_asset_channel_refuses_what_its_signer_cannot_anchor() {
+		use crate::ln::chan_utils::HolderCommitmentTransaction;
+		use crate::sign::ecdsa::EcdsaChannelSigner;
+
+		let builder = asset_builder();
+		let refusing = AssetSigner::new(None);
+		let unanchored = builder.build_asset(1000, 2000, Vec::new(), &refusing);
+		assert!(refusing.commitment.lock().unwrap().is_some(), "the signer was asked");
+		assert_eq!(unanchored.asset_anchor(), None);
+		assert_eq!(unanchored.built.transaction.output.len(), 3, "P2A and the two balances");
+
+		let keys = crate::sign::KeysManager::new(&[42; 32], 42, 42, true);
+		let signer = keys.derive_channel_signer(keys.generate_channel_keys_id(false, 0));
+		let secp_ctx = &builder.secp_ctx;
+		let params = &builder.channel_parameters;
+		assert!(signer
+			.sign_counterparty_commitment(params, &unanchored, Vec::new(), Vec::new(), secp_ctx)
+			.is_err());
+		let dummy_sig = crate::crypto::utils::sign(
+			secp_ctx,
+			&secp256k1::Message::from_digest([42; 32]),
+			&SecretKey::from_slice(&[42; 32]).unwrap(),
+		);
+		let funding_key = params.holder_pubkeys.funding_pubkey;
+		let holder = HolderCommitmentTransaction::new(
+			unanchored,
+			dummy_sig,
+			Vec::new(),
+			&funding_key,
+			&funding_key,
+		);
+		assert!(signer.sign_holder_commitment(params, &holder, secp_ctx).is_err());
+
+		let anchoring = AssetSigner::new(Some(asset_anchor_script()));
+		let anchored = builder.build_asset(1000, 2000, Vec::new(), &anchoring);
+		assert!(signer
+			.sign_counterparty_commitment(params, &anchored, Vec::new(), Vec::new(), secp_ctx)
+			.is_ok());
+
+		let closing = ClosingTransaction::new_anchored(
+			1000,
+			2000,
+			ScriptBuf::new(),
+			ScriptBuf::new(),
+			bitcoin::OutPoint::null(),
+			None,
+			Some(AssetClosingInput {
+				signer: &refusing,
+				asset_open: &ASSET_OPEN,
+				holder_amount: 0,
+				counterparty_amount: 0,
+			}),
+		);
+		assert!(refusing.closing.lock().unwrap().is_some(), "the signer was asked");
+		assert_eq!(closing.asset_anchor(), None);
+	}
+
+	fn htlc_fixture(
+		channel_type: ChannelTypeFeatures, holder_broadcasts: bool,
+	) -> (TestCommitmentTxBuilder, crate::sign::InMemorySigner, CommitmentTransaction) {
+		let keys = crate::sign::KeysManager::new(&[42; 32], 42, 42, true);
+		let signer = keys.derive_channel_signer(keys.generate_channel_keys_id(false, 0));
+		let mut builder = TestCommitmentTxBuilder::new();
+		builder.feerate_per_kw = 0;
+		let params = &mut builder.channel_parameters;
+		params.channel_type_features = channel_type.clone();
+		params.holder_pubkeys = signer.pubkeys(&builder.secp_ctx);
+		params.holder_selected_contest_delay = 144;
+		params.counterparty_parameters.as_mut().unwrap().selected_contest_delay = 144;
+		params.channel_value_satoshis = 10_000;
+
+		let asset_amount = channel_type.supports_asset_channel().then_some(70);
+		let htlc = |offered: bool, amount_msat: u64| HTLCOutputInCommitment {
+			offered,
+			amount_msat,
+			cltv_expiry: 500,
+			payment_hash: PaymentHash([3; 32]),
+			transaction_output_index: None,
+			rgb_amount: None,
+			asset_amount,
+		};
+		let anchoring = AssetSigner::new(Some(asset_anchor_script()));
+		let asset = channel_type.supports_asset_channel().then(|| AssetCommitmentInput {
+			signer: &anchoring,
+			asset_open: &ASSET_OPEN,
+			broadcaster_amount: 0,
+			countersignatory_amount: 0,
+		});
+		let tx = {
+			let params = &builder.channel_parameters;
+			let directed = if holder_broadcasts {
+				params.as_holder_broadcastable()
+			} else {
+				params.as_counterparty_broadcastable()
+			};
+			CommitmentTransaction::new_anchored(
+				0,
+				&builder.per_commitment_point,
+				1000,
+				2000,
+				0,
+				vec![htlc(true, 2_000_000), htlc(false, 3_000_000)],
+				&directed,
+				None,
+				asset,
+				&builder.secp_ctx,
+			)
+		};
+		(builder, signer, tx)
+	}
+
+	fn htlc_tx_of(
+		tx: &CommitmentTransaction, htlc: &HTLCOutputInCommitment,
+		channel_type: &ChannelTypeFeatures,
+	) -> (Transaction, ScriptBuf) {
+		use crate::ln::chan_utils::build_htlc_transaction;
+
+		let trusted = tx.trust();
+		let keys = trusted.keys();
+		let htlc_tx = build_htlc_transaction(
+			&trusted.txid(),
+			0,
+			144,
+			htlc,
+			channel_type,
+			&keys.broadcaster_delayed_payment_key,
+			&keys.revocation_key,
+			None,
+		);
+		(htlc_tx, get_htlc_redeemscript(htlc, channel_type, keys))
+	}
+
+	fn htlc_sighash(
+		htlc_tx: &Transaction, htlc: &HTLCOutputInCommitment, script: &ScriptBuf,
+		sighash_type: bitcoin::sighash::EcdsaSighashType,
+	) -> secp256k1::Message {
+		let sighash = bitcoin::sighash::SighashCache::new(htlc_tx)
+			.p2wsh_signature_hash(0, script, htlc.to_bitcoin_amount(), sighash_type)
+			.unwrap();
+		secp256k1::Message::from_digest(sighash.to_byte_array())
+	}
+
+	#[test]
+	fn an_asset_channels_htlc_transactions_are_v3_zero_fee_and_end_in_a_p2a() {
+		use crate::ln::chan_utils::get_revokeable_redeemscript;
+		use bitcoin::amount::Amount;
+		use bitcoin::transaction::Version;
+
+		let channel_type = asset_channel_type();
+		for holder_broadcasts in [true, false] {
+			let (_, _, tx) = htlc_fixture(channel_type.clone(), holder_broadcasts);
+			let trusted = tx.trust();
+			let keys = trusted.keys();
+			assert!(tx.nondust_htlcs().iter().any(|htlc| htlc.offered), "an HTLC-timeout");
+			assert!(tx.nondust_htlcs().iter().any(|htlc| !htlc.offered), "an HTLC-success");
+			for htlc in tx.nondust_htlcs() {
+				let (htlc_tx, _) = htlc_tx_of(&tx, htlc, &channel_type);
+				assert_eq!(htlc_tx.version, Version::non_standard(3));
+				let lock_time = if htlc.offered { htlc.cltv_expiry } else { 0 };
+				assert_eq!(htlc_tx.lock_time.to_consensus_u32(), lock_time);
+				assert_eq!(htlc_tx.input.len(), 1);
+				let vout = htlc.transaction_output_index.unwrap();
+				assert_eq!(
+					htlc_tx.input[0].previous_output,
+					bitcoin::OutPoint { txid: trusted.txid(), vout }
+				);
+
+				let payout = get_revokeable_redeemscript(
+					&keys.revocation_key,
+					144,
+					&keys.broadcaster_delayed_payment_key,
+				);
+				assert_eq!(htlc_tx.output.len(), 2);
+				assert_eq!(htlc_tx.output[0].script_pubkey, payout.to_p2wsh());
+				assert_eq!(htlc_tx.output[0].value, htlc.to_bitcoin_amount());
+				assert_eq!(htlc_tx.output[1].script_pubkey, shared_anchor_script_pubkey());
+				assert_eq!(htlc_tx.output[1].value, Amount::ZERO);
+
+				assert!(htlc_tx.output.iter().all(|output| !output.script_pubkey.is_op_return()));
+			}
+		}
+	}
+
+	#[test]
+	fn an_asset_channels_htlc_signatures_are_sighash_all() {
+		use crate::ln::chan_utils::{build_htlc_input_witness, htlc_tx_sighash_type};
+		use crate::sign::ecdsa::EcdsaChannelSigner;
+		use bitcoin::sighash::EcdsaSighashType;
+
+		let channel_type = asset_channel_type();
+		assert_eq!(htlc_tx_sighash_type(&channel_type), EcdsaSighashType::All);
+
+		let (builder, signer, tx) = htlc_fixture(channel_type.clone(), false);
+		let secp_ctx = &builder.secp_ctx;
+		let params = &builder.channel_parameters;
+		let (_, htlc_sigs) = signer
+			.sign_counterparty_commitment(params, &tx, Vec::new(), Vec::new(), secp_ctx)
+			.unwrap();
+		assert_eq!(htlc_sigs.len(), 2);
+		let signer_key = tx.trust().keys().countersignatory_htlc_key.to_public_key();
+		for (htlc, sig) in tx.nondust_htlcs().iter().zip(htlc_sigs.iter()) {
+			let (htlc_tx, script) = htlc_tx_of(&tx, htlc, &channel_type);
+			let all = htlc_sighash(&htlc_tx, htlc, &script, EcdsaSighashType::All);
+			assert!(secp_ctx.verify_ecdsa(&all, sig, &signer_key).is_ok());
+			let single =
+				htlc_sighash(&htlc_tx, htlc, &script, EcdsaSighashType::SinglePlusAnyoneCanPay);
+			assert!(secp_ctx.verify_ecdsa(&single, sig, &signer_key).is_err());
+
+			let witness = build_htlc_input_witness(sig, sig, &None, &script, &channel_type);
+			assert_eq!(witness.nth(1).unwrap().last(), Some(&(EcdsaSighashType::All as u8)));
+			assert_eq!(witness.nth(2).unwrap().last(), Some(&(EcdsaSighashType::All as u8)));
+		}
+	}
+
+	#[test]
+	fn an_asset_channel_refuses_single_acp_and_a_redirected_second_stage() {
+		use crate::crypto::utils::sign;
+		use crate::ln::chan_utils::{derive_private_key, htlc_tx_sighash_type};
+		use crate::sign::ecdsa::EcdsaChannelSigner;
+		use crate::sign::{ChannelDerivationParameters, HTLCDescriptor};
+		use bitcoin::amount::Amount;
+		use bitcoin::sighash::EcdsaSighashType;
+		use bitcoin::TxOut;
+
+		let channel_type = asset_channel_type();
+		let (builder, signer, tx) = htlc_fixture(channel_type.clone(), false);
+		let secp_ctx = &builder.secp_ctx;
+		let keys = tx.trust().keys();
+		let htlc_key =
+			derive_private_key(secp_ctx, &keys.per_commitment_point, &signer.htlc_base_key);
+		let htlc_pubkey = keys.countersignatory_htlc_key.to_public_key();
+		assert_eq!(PublicKey::from_secret_key(secp_ctx, &htlc_key), htlc_pubkey);
+		let htlc = &tx.nondust_htlcs()[0];
+		let (htlc_tx, script) = htlc_tx_of(&tx, htlc, &channel_type);
+		let accepted = |htlc_tx: &Transaction, sig: &secp256k1::ecdsa::Signature| {
+			let sighash = htlc_sighash(htlc_tx, htlc, &script, htlc_tx_sighash_type(&channel_type));
+			secp_ctx.verify_ecdsa(&sighash, sig, &htlc_pubkey).is_ok()
+		};
+		let single_acp = EcdsaSighashType::SinglePlusAnyoneCanPay;
+
+		let single = sign(secp_ctx, &htlc_sighash(&htlc_tx, htlc, &script, single_acp), &htlc_key);
+		assert!(!accepted(&htlc_tx, &single));
+		let all = sign(
+			secp_ctx,
+			&htlc_sighash(&htlc_tx, htlc, &script, EcdsaSighashType::All),
+			&htlc_key,
+		);
+		assert!(accepted(&htlc_tx, &all));
+
+		let mut redirected = htlc_tx.clone();
+		redirected.output.push(TxOut { script_pubkey: asset_anchor_script(), value: Amount::ZERO });
+		assert!(!accepted(&redirected, &all));
+		let still_single = htlc_sighash(&redirected, htlc, &script, single_acp);
+		assert!(secp_ctx.verify_ecdsa(&still_single, &single, &htlc_pubkey).is_ok());
+
+		let (builder, signer, tx) = htlc_fixture(channel_type.clone(), true);
+		let secp_ctx = &builder.secp_ctx;
+		let trusted = tx.trust();
+		let htlc = &tx.nondust_htlcs()[0];
+		let (htlc_tx, _) = htlc_tx_of(&tx, htlc, &channel_type);
+		let descriptor = HTLCDescriptor {
+			channel_derivation_parameters: ChannelDerivationParameters {
+				value_satoshis: builder.channel_parameters.channel_value_satoshis,
+				keys_id: signer.channel_keys_id(),
+				transaction_parameters: builder.channel_parameters.clone(),
+			},
+			commitment_txid: trusted.txid(),
+			per_commitment_number: trusted.commitment_number(),
+			per_commitment_point: trusted.per_commitment_point(),
+			feerate_per_kw: 0,
+			htlc: htlc.clone(),
+			preimage: None,
+			counterparty_sig: all,
+			rgb_htlc_anchor: None,
+		};
+		let signs = |htlc_tx: &Transaction, input: usize| {
+			signer.sign_holder_htlc_transaction(htlc_tx, input, &descriptor, secp_ctx).is_ok()
+		};
+		assert!(signs(&htlc_tx, 0));
+		let mut redirected = htlc_tx.clone();
+		redirected.output.push(TxOut { script_pubkey: asset_anchor_script(), value: Amount::ZERO });
+		assert!(!signs(&redirected, 0));
+		let mut without_p2a = htlc_tx.clone();
+		without_p2a.output.pop();
+		assert!(!signs(&without_p2a, 0));
+		let mut paying_a_fee = htlc_tx.clone();
+		paying_a_fee.output[0].value = paying_a_fee.output[0].value - Amount::from_sat(100);
+		assert!(!signs(&paying_a_fee, 0));
+		let mut aggregated = htlc_tx.clone();
+		aggregated.input.insert(0, htlc_tx.input[0].clone());
+		assert!(!signs(&aggregated, 1));
+	}
+
+	#[test]
+	fn a_zero_fee_commitment_channel_keeps_single_acp_htlc_transactions() {
+		use crate::ln::chan_utils::{build_htlc_input_witness, htlc_tx_sighash_type};
+		use crate::sign::ecdsa::EcdsaChannelSigner;
+		use bitcoin::sighash::EcdsaSighashType;
+		use bitcoin::transaction::Version;
+
+		let single_acp = EcdsaSighashType::SinglePlusAnyoneCanPay;
+		let channel_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		assert_eq!(htlc_tx_sighash_type(&channel_type), single_acp);
+		let anchors = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		assert_eq!(htlc_tx_sighash_type(&anchors), single_acp);
+		let legacy = ChannelTypeFeatures::only_static_remote_key();
+		assert_eq!(htlc_tx_sighash_type(&legacy), EcdsaSighashType::All);
+		let mut rgb = anchors.clone();
+		rgb.set_rgb_channel_required();
+		assert_eq!(htlc_tx_sighash_type(&rgb), single_acp);
+
+		let (builder, signer, tx) = htlc_fixture(channel_type.clone(), false);
+		let secp_ctx = &builder.secp_ctx;
+		let params = &builder.channel_parameters;
+		let (_, htlc_sigs) = signer
+			.sign_counterparty_commitment(params, &tx, Vec::new(), Vec::new(), secp_ctx)
+			.unwrap();
+		let signer_key = tx.trust().keys().countersignatory_htlc_key.to_public_key();
+		for (htlc, sig) in tx.nondust_htlcs().iter().zip(htlc_sigs.iter()) {
+			let (htlc_tx, script) = htlc_tx_of(&tx, htlc, &channel_type);
+			assert_eq!(htlc_tx.version, Version::non_standard(3));
+			assert_eq!(htlc_tx.output.len(), 1, "the payout alone, no P2A");
+			assert_eq!(htlc_tx.output[0].value, htlc.to_bitcoin_amount());
+			let single = htlc_sighash(&htlc_tx, htlc, &script, single_acp);
+			assert!(secp_ctx.verify_ecdsa(&single, sig, &signer_key).is_ok());
+			let all = htlc_sighash(&htlc_tx, htlc, &script, EcdsaSighashType::All);
+			assert!(secp_ctx.verify_ecdsa(&all, sig, &signer_key).is_err());
+			let witness = build_htlc_input_witness(sig, sig, &None, &script, &channel_type);
+			assert_eq!(witness.nth(1).unwrap().last(), Some(&(single_acp as u8)));
 		}
 	}
 
@@ -2394,6 +3720,8 @@ mod tests {
 			cltv_expiry: 100,
 			payment_hash: PaymentHash([42; 32]),
 			transaction_output_index: None,
+			rgb_amount: None,
+			asset_amount: None,
 		};
 
 		let offered_htlc = HTLCOutputInCommitment {
@@ -2402,6 +3730,8 @@ mod tests {
 			cltv_expiry: 100,
 			payment_hash: PaymentHash([43; 32]),
 			transaction_output_index: None,
+			rgb_amount: None,
+			asset_amount: None,
 		};
 
 		// Generate broadcaster output and received and offered HTLC outputs, w/o anchors
@@ -2963,6 +4293,8 @@ mod tests {
 			cltv_expiry: 123,
 			payment_hash: PaymentHash([0xbb; 32]),
 			transaction_output_index: Some(0),
+			rgb_amount: None,
+			asset_amount: None,
 		};
 
 		// Check amount sorting

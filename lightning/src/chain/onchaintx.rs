@@ -29,11 +29,14 @@ use crate::chain::package::{PackageSolvingData, PackageTemplate};
 use crate::chain::transaction::MaybeSignedTransaction;
 use crate::chain::ClaimId;
 use crate::ln::chan_utils::{
-	get_keyed_anchor_redeemscript, shared_anchor_script_pubkey, ChannelTransactionParameters,
-	HTLCOutputInCommitment, HolderCommitmentTransaction,
+	get_keyed_anchor_redeemscript, is_asset_htlc_transaction, shared_anchor_script_pubkey,
+	ChannelTransactionParameters, HTLCOutputInCommitment, HolderCommitmentTransaction,
 };
 use crate::ln::msgs::DecodeError;
-use crate::sign::{ecdsa::EcdsaChannelSigner, EntropySource, HTLCDescriptor, SignerProvider};
+use crate::sign::{
+	ecdsa::EcdsaChannelSigner, ChannelDerivationParameters, EntropySource, HTLCDescriptor,
+	SignerProvider,
+};
 use crate::util::logger::Logger;
 use crate::util::ser::{
 	MaybeReadable, Readable, ReadableArgs, UpgradableRequired, Writeable, Writer,
@@ -192,6 +195,12 @@ pub(crate) enum ClaimEvent {
 		target_feerate_sat_per_1000_weight: u32,
 		htlcs: Vec<HTLCDescriptor>,
 		tx_lock_time: LockTime,
+	},
+	BumpSignedClaim {
+		package_target_feerate_sat_per_1000_weight: u32,
+		claim_tx: Transaction,
+		anchor_output_idx: u32,
+		channel_derivation_parameters: ChannelDerivationParameters,
 	},
 }
 
@@ -644,9 +653,33 @@ impl<ChannelSigner: EcdsaChannelSigner> OnchainTxHandler<ChannelSigner> {
 					.map(|tx| (new_timer, 0, OnchainClaim::Tx(tx)))
 			}
 
+			if cached_request.is_asset_claim() {
+				let maybe_signed_claim = cached_request
+					.finalize_asset_claim(self, destination_script.to_owned())?;
+				if !maybe_signed_claim.is_fully_signed() {
+					return Some((new_timer, 0, OnchainClaim::Tx(maybe_signed_claim)));
+				}
+				let package_target_feerate_sat_per_1000_weight = cached_request
+					.compute_package_feerate(fee_estimator, conf_target, feerate_strategy);
+				let channel_parameters = self.channel_parameters();
+				let channel_derivation_parameters = ChannelDerivationParameters {
+					value_satoshis: channel_parameters.channel_value_satoshis,
+					keys_id: self.channel_keys_id(),
+					transaction_parameters: channel_parameters.clone(),
+				};
+				return Some((
+					new_timer,
+					package_target_feerate_sat_per_1000_weight as u64,
+					OnchainClaim::Event(ClaimEvent::BumpSignedClaim {
+						package_target_feerate_sat_per_1000_weight,
+						claim_tx: maybe_signed_claim.0,
+						anchor_output_idx: 1,
+						channel_derivation_parameters,
+					}),
+				));
+			}
+
 			return inputs.find_map(|input| match input {
-				// Commitment inputs with anchors support are the only untractable inputs supported
-				// thus far that require external funding.
 				PackageSolvingData::HolderFundingOutput(output) => {
 					let maybe_signed_commitment_tx = output.get_maybe_signed_commitment_tx(self);
 					let tx = if maybe_signed_commitment_tx.is_fully_signed() {
@@ -711,8 +744,30 @@ impl<ChannelSigner: EcdsaChannelSigner> OnchainTxHandler<ChannelSigner> {
 						None => Some((new_timer, 0, OnchainClaim::Tx(MaybeSignedTransaction(tx)))),
 					}
 				},
+				PackageSolvingData::HolderHTLCOutput(output) => {
+					let outpoint = cached_request.outpoints()[0];
+					let htlc_descriptor = output.get_htlc_descriptor(self, outpoint)?;
+					let maybe_signed_htlc_tx = output.get_maybe_signed_htlc_tx(self, outpoint)?;
+					if !maybe_signed_htlc_tx.is_fully_signed() {
+						return Some((new_timer, 0, OnchainClaim::Tx(maybe_signed_htlc_tx)));
+					}
+					let htlc_tx = maybe_signed_htlc_tx.0;
+					debug_assert!(is_asset_htlc_transaction(&htlc_tx, htlc_descriptor.htlc.to_bitcoin_amount()));
+					let package_target_feerate_sat_per_1000_weight = cached_request
+						.compute_package_feerate(fee_estimator, conf_target, feerate_strategy);
+					Some((
+						new_timer,
+						package_target_feerate_sat_per_1000_weight as u64,
+						OnchainClaim::Event(ClaimEvent::BumpSignedClaim {
+							package_target_feerate_sat_per_1000_weight,
+							claim_tx: htlc_tx,
+							anchor_output_idx: 1,
+							channel_derivation_parameters: htlc_descriptor.channel_derivation_parameters,
+						}),
+					))
+				},
 				_ => {
-					debug_assert!(false, "Only HolderFundingOutput inputs should be untractable and require external funding");
+					debug_assert!(false, "Only HolderFundingOutput and asset HolderHTLCOutput inputs should be untractable and require external funding");
 					None
 				},
 			})
@@ -883,6 +938,8 @@ impl<ChannelSigner: EcdsaChannelSigner> OnchainTxHandler<ChannelSigner> {
 								// underlying set of HTLCs changes.
 								ClaimId::from_htlcs(htlcs)
 							},
+							ClaimEvent::BumpSignedClaim { ref claim_tx, .. } =>
+								ClaimId(claim_tx.compute_txid().to_byte_array()),
 						};
 						debug_assert!(self.pending_claim_requests.get(&claim_id).is_none());
 						debug_assert_eq!(self.pending_claim_events.iter().filter(|entry| entry.0 == claim_id).count(), 0);
@@ -1369,6 +1426,8 @@ mod tests {
 					cltv_expiry: i as u32,
 					payment_hash: hash,
 					transaction_output_index: Some(i as u32),
+					rgb_amount: None,
+					asset_amount: None,
 				}
 			);
 		}
@@ -1415,6 +1474,7 @@ mod tests {
 						per_commitment_point: holder_commit.per_commitment_point(),
 						feerate_per_kw: holder_commit.negotiated_feerate_per_kw(),
 						htlc: htlc.clone(),
+						rgb_htlc_anchor: None,
 						preimage: None,
 						counterparty_sig: *counterparty_sig,
 					},
@@ -1462,5 +1522,337 @@ mod tests {
 		let txs_broadcasted = broadcaster.txn_broadcast();
 		assert_eq!(txs_broadcasted.len(), 1);
 		assert_eq!(txs_broadcasted[0].lock_time.to_consensus_u32(), 2);
+	}
+
+	fn asset_channel_tx_handler(
+		nondust_htlcs: Vec<HTLCOutputInCommitment>, destination_script: &ScriptBuf,
+	) -> OnchainTxHandler<InMemorySigner> {
+		let secp_ctx = Secp256k1::new();
+		let signer = InMemorySigner::new(
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			true,
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			[41; 32],
+			[0; 32],
+			[0; 32],
+		);
+		let pubkeys = signer.pubkeys(&secp_ctx);
+		let funding_outpoint = OutPoint { txid: Txid::all_zeros(), index: u16::MAX };
+		let mut channel_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		channel_type.set_asset_channel_required();
+		let chan_params = ChannelTransactionParameters {
+			holder_pubkeys: pubkeys.clone(),
+			holder_selected_contest_delay: 66,
+			is_outbound_from_holder: true,
+			counterparty_parameters: Some(CounterpartyChannelTransactionParameters {
+				pubkeys,
+				selected_contest_delay: 67,
+			}),
+			funding_outpoint: Some(funding_outpoint),
+			splice_parent_funding_txid: None,
+			channel_type_features: channel_type.clone(),
+			channel_value_satoshis: 0,
+		};
+
+		let holder_commit =
+			HolderCommitmentTransaction::dummy(1000000, funding_outpoint, nondust_htlcs);
+		OnchainTxHandler::new(
+			1000000,
+			[0; 32],
+			destination_script.clone(),
+			signer,
+			chan_params,
+			holder_commit,
+			secp_ctx,
+		)
+	}
+
+	#[test]
+	fn an_asset_channels_htlc_claim_yields_its_signed_transaction_for_a_p2a_child() {
+		use super::{ClaimEvent, FeerateStrategy};
+		use crate::chain::ClaimId;
+		use crate::ln::chan_utils::{htlc_timeout_tx_weight, shared_anchor_script_pubkey};
+		use bitcoin::transaction::Version;
+		use bitcoin::{Amount, TxOut};
+
+		let mut nondust_htlcs = Vec::new();
+		for i in 0..2 {
+			let preimage = PaymentPreimage([i; 32]);
+			let hash = PaymentHash(Sha256::hash(&preimage.0[..]).to_byte_array());
+			nondust_htlcs.push(HTLCOutputInCommitment {
+				offered: true,
+				amount_msat: 330_000,
+				cltv_expiry: i as u32,
+				payment_hash: hash,
+				transaction_output_index: Some(i as u32),
+				rgb_amount: None,
+				asset_amount: None,
+			});
+		}
+		let destination_script = ScriptBuf::new();
+		let mut channel_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		channel_type.set_asset_channel_required();
+		let mut tx_handler = asset_channel_tx_handler(nondust_htlcs, &destination_script);
+
+		let broadcaster = TestBroadcaster::new(Network::Testnet);
+		{
+			let mut blocks = broadcaster.blocks.lock().unwrap();
+			let genesis_hash = blocks[0].0.block_hash();
+			blocks.push((create_dummy_block(genesis_hash, 0, Vec::new()), 1));
+		}
+		let fee_estimator = TestFeeEstimator::new(253);
+		let fee_estimator = LowerBoundedFeeEstimator::new(&fee_estimator);
+		let logger = TestLogger::new();
+
+		let holder_commit = tx_handler.current_holder_commitment_tx();
+		let holder_commit_txid = holder_commit.trust().txid();
+		let mut requests = Vec::new();
+		for (htlc, counterparty_sig) in
+			holder_commit.nondust_htlcs().iter().zip(holder_commit.counterparty_htlc_sigs.iter())
+		{
+			let descriptor = HTLCDescriptor {
+				channel_derivation_parameters: ChannelDerivationParameters {
+					value_satoshis: tx_handler.channel_value_satoshis,
+					keys_id: tx_handler.channel_keys_id,
+					transaction_parameters: tx_handler.channel_transaction_parameters.clone(),
+				},
+				commitment_txid: holder_commit_txid,
+				per_commitment_number: holder_commit.commitment_number(),
+				per_commitment_point: holder_commit.per_commitment_point(),
+				feerate_per_kw: holder_commit.negotiated_feerate_per_kw(),
+				htlc: htlc.clone(),
+				rgb_htlc_anchor: None,
+				preimage: None,
+				counterparty_sig: *counterparty_sig,
+			};
+			requests.push(PackageTemplate::build_package(
+				holder_commit_txid,
+				htlc.transaction_output_index.unwrap(),
+				PackageSolvingData::HolderHTLCOutput(HolderHTLCOutput::build(descriptor, 0)),
+				0,
+			));
+		}
+		tx_handler.update_claims_view_from_requests(
+			requests,
+			1,
+			1,
+			&&broadcaster,
+			ConfirmationTarget::UrgentOnChainSweep,
+			&destination_script,
+			&fee_estimator,
+			&logger,
+		);
+
+		assert!(broadcaster.txn_broadcast().is_empty(), "a zero-fee parent alone is rejected");
+		let events = tx_handler.get_and_clear_pending_claim_events();
+		assert_eq!(events.len(), 2, "one claim, and so one child, per HTLC");
+		let mut yielded = Vec::new();
+		for (claim_id, event) in events {
+			let (feerate, htlc_tx, anchor_output_idx, derivation) = match event {
+				ClaimEvent::BumpSignedClaim {
+					package_target_feerate_sat_per_1000_weight,
+					claim_tx: htlc_tx,
+					anchor_output_idx,
+					channel_derivation_parameters,
+				} => (
+					package_target_feerate_sat_per_1000_weight,
+					htlc_tx,
+					anchor_output_idx,
+					channel_derivation_parameters,
+				),
+				_ => panic!("an asset channel's HTLC claim is a BumpSignedClaim"),
+			};
+			assert_eq!(claim_id, ClaimId(htlc_tx.compute_txid().to_byte_array()));
+			assert_eq!(feerate, 253);
+			assert_eq!(derivation.transaction_parameters.channel_type_features, channel_type);
+
+			assert_eq!(htlc_tx.version, Version::non_standard(3));
+			assert_eq!(htlc_tx.input.len(), 1);
+			assert_eq!(htlc_tx.input[0].previous_output.txid, holder_commit_txid);
+			assert!(!htlc_tx.input[0].witness.is_empty(), "fully signed");
+			assert_eq!(htlc_tx.output.len(), 2);
+			assert_eq!(htlc_tx.output[0].value, Amount::from_sat(330), "no fee");
+			assert_eq!(anchor_output_idx, 1);
+			let p2a = TxOut { value: Amount::ZERO, script_pubkey: shared_anchor_script_pubkey() };
+			assert_eq!(htlc_tx.output[1], p2a);
+
+			let zero_fee = ChannelTypeFeatures::anchors_zero_fee_commitments();
+			assert_eq!(
+				htlc_timeout_tx_weight(&channel_type),
+				htlc_timeout_tx_weight(&zero_fee) + 52
+			);
+			assert!(htlc_tx.weight().to_wu() <= htlc_timeout_tx_weight(&channel_type));
+			assert!(htlc_tx.weight().to_wu() > htlc_timeout_tx_weight(&zero_fee));
+
+			yielded.push((claim_id, htlc_tx.compute_txid(), feerate));
+		}
+
+		tx_handler.rebroadcast_pending_claims(
+			1,
+			FeerateStrategy::ForceBump,
+			&&broadcaster,
+			ConfirmationTarget::UrgentOnChainSweep,
+			&destination_script,
+			&fee_estimator,
+			&logger,
+		);
+		assert!(broadcaster.txn_broadcast().is_empty());
+		let events = tx_handler.get_and_clear_pending_claim_events();
+		assert_eq!(events.len(), 2);
+		for (claim_id, event) in events {
+			let (_, txid, feerate) =
+				yielded.iter().find(|(id, ..)| *id == claim_id).expect("the same claim id");
+			match event {
+				ClaimEvent::BumpSignedClaim {
+					package_target_feerate_sat_per_1000_weight,
+					claim_tx: htlc_tx,
+					..
+				} => {
+					assert_eq!(htlc_tx.compute_txid(), *txid);
+					assert!(package_target_feerate_sat_per_1000_weight > *feerate);
+				},
+				_ => panic!("an asset channel's HTLC claim is a BumpSignedClaim"),
+			}
+		}
+	}
+
+	#[test]
+	fn an_asset_channels_counterparty_and_justice_claims_yield_signed_transactions_for_p2a_children(
+	) {
+		use super::{ClaimEvent, FeerateStrategy};
+		use crate::chain::package::{CounterpartyOfferedHTLCOutput, RevokedOutput};
+		use crate::chain::ClaimId;
+		use crate::ln::chan_utils::shared_anchor_script_pubkey;
+		use bitcoin::transaction::Version;
+		use bitcoin::{Amount, TxOut, WPubkeyHash};
+
+		let destination_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([7; 20]));
+		let mut tx_handler = asset_channel_tx_handler(Vec::new(), &destination_script);
+		let channel_parameters = tx_handler.channel_transaction_parameters.clone();
+
+		let broadcaster = TestBroadcaster::new(Network::Testnet);
+		{
+			let mut blocks = broadcaster.blocks.lock().unwrap();
+			let genesis_hash = blocks[0].0.block_hash();
+			blocks.push((create_dummy_block(genesis_hash, 0, Vec::new()), 1));
+		}
+		let fee_estimator = TestFeeEstimator::new(253);
+		let fee_estimator = LowerBoundedFeeEstimator::new(&fee_estimator);
+		let logger = TestLogger::new();
+
+		let secp_ctx = Secp256k1::new();
+		let per_commitment_key = SecretKey::from_slice(&[3; 32]).unwrap();
+		let per_commitment_point = PublicKey::from_secret_key(&secp_ctx, &per_commitment_key);
+		let preimage = PaymentPreimage([5; 32]);
+		let htlc = HTLCOutputInCommitment {
+			offered: true,
+			amount_msat: 354_000,
+			cltv_expiry: 500,
+			payment_hash: PaymentHash(Sha256::hash(&preimage.0[..]).to_byte_array()),
+			transaction_output_index: Some(1),
+			rgb_amount: None,
+			asset_amount: Some(300),
+		};
+		let commitment_txid = Txid::from_byte_array([9; 32]);
+		let claims = [
+			(
+				1,
+				PackageSolvingData::CounterpartyOfferedHTLCOutput(
+					CounterpartyOfferedHTLCOutput::build(
+						per_commitment_point,
+						preimage,
+						htlc,
+						channel_parameters.clone(),
+						Some(0),
+					),
+				),
+				354,
+			),
+			(
+				2,
+				PackageSolvingData::RevokedOutput(RevokedOutput::build(
+					per_commitment_point,
+					per_commitment_key,
+					Amount::from_sat(20_000),
+					channel_parameters.clone(),
+					0,
+				)),
+				20_000,
+			),
+		];
+		let mut requests = Vec::new();
+		for (vout, input, _) in claims.iter() {
+			let package = PackageTemplate::build_package(commitment_txid, *vout, input.clone(), 0);
+			assert!(package.is_asset_claim());
+			assert!(!package.is_malleable(), "never merged");
+			assert!(package.requires_external_funding());
+			requests.push(package);
+		}
+		tx_handler.update_claims_view_from_requests(
+			requests,
+			1,
+			1,
+			&&broadcaster,
+			ConfirmationTarget::UrgentOnChainSweep,
+			&destination_script,
+			&fee_estimator,
+			&logger,
+		);
+
+		assert!(broadcaster.txn_broadcast().is_empty(), "a zero-fee parent alone is rejected");
+		let events = tx_handler.get_and_clear_pending_claim_events();
+		assert_eq!(events.len(), 2, "one claim, and so one child, per output");
+		let mut yielded = Vec::new();
+		for (claim_id, event) in events {
+			let (claim_tx, anchor_output_idx) = match event {
+				ClaimEvent::BumpSignedClaim { claim_tx, anchor_output_idx, .. } => {
+					(claim_tx, anchor_output_idx)
+				},
+				_ => panic!("an asset channel's claim is a BumpSignedClaim"),
+			};
+			assert_eq!(claim_id, ClaimId(claim_tx.compute_txid().to_byte_array()));
+			let spent = claim_tx.input[0].previous_output;
+			let (_, _, value) = claims.iter().find(|(vout, ..)| *vout == spent.vout).unwrap();
+
+			assert_eq!(claim_tx.version, Version::non_standard(3));
+			assert_eq!(claim_tx.input.len(), 1);
+			assert_eq!(spent.txid, commitment_txid);
+			assert!(!claim_tx.input[0].witness.is_empty(), "fully signed");
+			assert_eq!(claim_tx.output.len(), 2);
+			let payout = TxOut {
+				value: Amount::from_sat(*value),
+				script_pubkey: destination_script.clone(),
+			};
+			assert_eq!(claim_tx.output[0], payout, "no fee");
+			assert_eq!(anchor_output_idx, 1);
+			let p2a = TxOut { value: Amount::ZERO, script_pubkey: shared_anchor_script_pubkey() };
+			assert_eq!(claim_tx.output[1], p2a);
+			yielded.push(claim_tx.compute_txid());
+		}
+
+		tx_handler.rebroadcast_pending_claims(
+			2,
+			FeerateStrategy::ForceBump,
+			&&broadcaster,
+			ConfirmationTarget::UrgentOnChainSweep,
+			&destination_script,
+			&fee_estimator,
+			&logger,
+		);
+		assert!(broadcaster.txn_broadcast().is_empty());
+		let events = tx_handler.get_and_clear_pending_claim_events();
+		assert_eq!(events.len(), 2);
+		for (_, event) in events {
+			match event {
+				ClaimEvent::BumpSignedClaim { claim_tx, .. } => {
+					assert!(yielded.contains(&claim_tx.compute_txid()));
+				},
+				_ => panic!("an asset channel's claim is a BumpSignedClaim"),
+			}
+		}
 	}
 }

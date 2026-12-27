@@ -461,6 +461,10 @@ pub struct RouteHop {
 	///
 	/// Will be `true` for objects serialized with LDK version 0.0.116 and before.
 	pub maybe_announced_channel: bool,
+	/// RGB units on this HTLC.
+	pub rgb_amount: Option<u64>,
+	/// Asset units on this HTLC.
+	pub asset_amount: Option<u64>,
 }
 
 impl_writeable_tlv_based!(RouteHop, {
@@ -471,6 +475,8 @@ impl_writeable_tlv_based!(RouteHop, {
 	(6, channel_features, required),
 	(8, fee_msat, required),
 	(10, cltv_expiry_delta, required),
+	(827167, rgb_amount, option),
+	(827177, asset_amount, option),
 });
 
 /// A Trampoline hop in a route, and additional metadata about it. "Hop" is defined as a node.
@@ -3704,6 +3710,8 @@ where L::Target: Logger {
 				fee_msat: hop.fee_msat,
 				cltv_expiry_delta: hop.candidate.cltv_expiry_delta(),
 				maybe_announced_channel,
+				rgb_amount: None,
+				asset_amount: None,
 			});
 		}
 		let mut final_cltv_delta = final_cltv_expiry_delta;
@@ -4018,6 +4026,7 @@ mod tests {
 		#[allow(deprecated)] // TODO: Remove once balance_msat is removed.
 		ChannelDetails {
 			channel_id: ChannelId::new_zero(),
+			channel_keys_id: [0; 32],
 			counterparty: ChannelCounterparty {
 				features,
 				node_id,
@@ -7372,17 +7381,17 @@ mod tests {
 				RouteHop {
 					pubkey: PublicKey::from_slice(&<Vec<u8>>::from_hex("02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619").unwrap()[..]).unwrap(),
 					channel_features: ChannelFeatures::empty(), node_features: NodeFeatures::empty(),
-					short_channel_id: 0, fee_msat: 100, cltv_expiry_delta: 0, maybe_announced_channel: true,
+					short_channel_id: 0, fee_msat: 100, cltv_expiry_delta: 0, maybe_announced_channel: true, rgb_amount: None, asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(&<Vec<u8>>::from_hex("0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c").unwrap()[..]).unwrap(),
 					channel_features: ChannelFeatures::empty(), node_features: NodeFeatures::empty(),
-					short_channel_id: 0, fee_msat: 150, cltv_expiry_delta: 0, maybe_announced_channel: true,
+					short_channel_id: 0, fee_msat: 150, cltv_expiry_delta: 0, maybe_announced_channel: true, rgb_amount: None, asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(&<Vec<u8>>::from_hex("027f31ebc5462c1fdce1b737ecff52d37d75dea43ce11c74d25aa297165faa2007").unwrap()[..]).unwrap(),
 					channel_features: ChannelFeatures::empty(), node_features: NodeFeatures::empty(),
-					short_channel_id: 0, fee_msat: 225, cltv_expiry_delta: 0, maybe_announced_channel: true,
+					short_channel_id: 0, fee_msat: 225, cltv_expiry_delta: 0, maybe_announced_channel: true, rgb_amount: None, asset_amount: None,
 				},
 			], blinded_tail: None }],
 			route_params: None,
@@ -7399,23 +7408,23 @@ mod tests {
 				RouteHop {
 					pubkey: PublicKey::from_slice(&<Vec<u8>>::from_hex("02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619").unwrap()[..]).unwrap(),
 					channel_features: ChannelFeatures::empty(), node_features: NodeFeatures::empty(),
-					short_channel_id: 0, fee_msat: 100, cltv_expiry_delta: 0, maybe_announced_channel: true,
+					short_channel_id: 0, fee_msat: 100, cltv_expiry_delta: 0, maybe_announced_channel: true, rgb_amount: None, asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(&<Vec<u8>>::from_hex("0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c").unwrap()[..]).unwrap(),
 					channel_features: ChannelFeatures::empty(), node_features: NodeFeatures::empty(),
-					short_channel_id: 0, fee_msat: 150, cltv_expiry_delta: 0, maybe_announced_channel: true,
+					short_channel_id: 0, fee_msat: 150, cltv_expiry_delta: 0, maybe_announced_channel: true, rgb_amount: None, asset_amount: None,
 				},
 			], blinded_tail: None }, Path { hops: vec![
 				RouteHop {
 					pubkey: PublicKey::from_slice(&<Vec<u8>>::from_hex("02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619").unwrap()[..]).unwrap(),
 					channel_features: ChannelFeatures::empty(), node_features: NodeFeatures::empty(),
-					short_channel_id: 0, fee_msat: 100, cltv_expiry_delta: 0, maybe_announced_channel: true,
+					short_channel_id: 0, fee_msat: 100, cltv_expiry_delta: 0, maybe_announced_channel: true, rgb_amount: None, asset_amount: None,
 				},
 				RouteHop {
 					pubkey: PublicKey::from_slice(&<Vec<u8>>::from_hex("0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c").unwrap()[..]).unwrap(),
 					channel_features: ChannelFeatures::empty(), node_features: NodeFeatures::empty(),
-					short_channel_id: 0, fee_msat: 150, cltv_expiry_delta: 0, maybe_announced_channel: true,
+					short_channel_id: 0, fee_msat: 150, cltv_expiry_delta: 0, maybe_announced_channel: true, rgb_amount: None, asset_amount: None,
 				},
 			], blinded_tail: None }],
 			route_params: None,
@@ -8005,6 +8014,8 @@ mod tests {
 				fee_msat: 100,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: true,
+				rgb_amount: None,
+				asset_amount: None,
 			}],
 			blinded_tail: Some(BlindedTail {
 				trampoline_hops: vec![],
@@ -8024,6 +8035,8 @@ mod tests {
 				fee_msat: 100,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: true,
+				rgb_amount: None,
+				asset_amount: None,
 			}], blinded_tail: None }],
 			route_params: None,
 		};
@@ -8064,6 +8077,8 @@ mod tests {
 				fee_msat: 100,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 			RouteHop {
 				pubkey: ln_test_utils::pubkey(43),
@@ -8073,6 +8088,8 @@ mod tests {
 				fee_msat: 1,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			}],
 			blinded_tail: Some(BlindedTail {
 				trampoline_hops: vec![],
@@ -8100,6 +8117,8 @@ mod tests {
 				fee_msat: 100,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 			RouteHop {
 				pubkey: ln_test_utils::pubkey(43),
@@ -8109,6 +8128,8 @@ mod tests {
 				fee_msat: 1,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			}
 			],
 			blinded_tail: Some(BlindedTail {
@@ -9477,6 +9498,7 @@ pub(crate) mod bench_utils {
 		#[allow(deprecated)] // TODO: Remove once balance_msat is removed.
 		ChannelDetails {
 			channel_id: ChannelId::new_zero(),
+			channel_keys_id: [0; 32],
 			counterparty: ChannelCounterparty {
 				features: channelmanager::provided_init_features(&UserConfig::default()),
 				node_id,

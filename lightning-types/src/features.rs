@@ -175,6 +175,12 @@ mod sealed {
 			,
 			// Byte 19
 			HtlcHold,
+		
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,
+			RgbChannel | RgbRecovery | AssetChannel,
 		]
 	);
 	define_context!(
@@ -208,6 +214,11 @@ mod sealed {
 			,,,,,,,,,,,,
 			// Byte 32
 			DnsResolver,
+		
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,,,,,,,,,,,,,,
+			RgbChannel | RgbRecovery | AssetChannel,
 		]
 	);
 	define_context!(ChannelContext, []);
@@ -271,7 +282,13 @@ mod sealed {
 		,,,,,,,,,,
 		// Byte 17
 		AnchorZeroFeeCommitmentsStaging,
-	]);
+	
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,,,,,,,,,,,,,,,,,,,,,,
+			,,,,,,,
+			RgbChannel | AssetChannel,
+		]);
 
 	/// Defines a feature with the given bits for the specified [`Context`]s. The generated trait is
 	/// useful for manipulating feature flags.
@@ -753,6 +770,49 @@ mod sealed {
 	);
 
 	// Note: update the module-level docs when a new feature bit is added!
+
+	define_feature!(827,
+		RgbChannel,
+		[InitContext, NodeContext, ChannelTypeContext],
+		"Feature flags for RGB colored channels. Called `rgb_channel` in bLIP-0070. \
+		 Bit 826 is set in `channel_type` to negotiate a specific RGB channel; bit 827 \
+		 advertises support in `init` and `node_announcement`.",
+		set_rgb_channel_optional,
+		set_rgb_channel_required,
+		clear_rgb_channel,
+		supports_rgb_channel,
+		requires_rgb_channel
+	);
+
+	define_feature!(829,
+		RgbRecovery,
+		[InitContext, NodeContext],
+		"Feature flags for bLIP-0072's RGB recovery. A node that sets it answers \
+		 `RGBR_QUERY_CHANNEL_CLOSE` for channels it has closed. It is a node \
+		 capability rather than a channel one — recovery happens after a channel is \
+		 gone, where there is no `channel_type` left to negotiate — so unlike \
+		 `rgb_channel` (827) it appears only in `init` and `node_announcement`.",
+		set_rgb_recovery_optional,
+		set_rgb_recovery_required,
+		clear_rgb_recovery,
+		supports_rgb_recovery,
+		requires_rgb_recovery
+	);
+
+	define_feature!(
+		831,
+		AssetChannel,
+		[InitContext, NodeContext, ChannelTypeContext],
+		"Feature flags for asset channels: a protocol-tagged asset (Runes first) \
+		 carried in channel transactions. Requires zero-fee commitments. \
+		 Bit 830 is set in `channel_type` together with `option_zero_fee_commitments`; \
+		 bit 831 advertises support in `init` and `node_announcement`.",
+		set_asset_channel_optional,
+		set_asset_channel_required,
+		clear_asset_channel,
+		supports_asset_channel,
+		requires_asset_channel
+	);
 
 	#[cfg(any(test, feature = "_test_utils"))]
 	define_feature!(
@@ -1332,6 +1392,98 @@ pub(crate) fn unset_features_mask_at_position<T: sealed::Context>(
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn rgb_channel_sits_where_blip_0070_and_bitlight_put_it() {
+		let mut channel_type = ChannelTypeFeatures::empty();
+		channel_type.set_rgb_channel_required();
+		let flags = channel_type.le_flags();
+		assert_eq!(flags.len(), 104, "channel_type must be 104 bytes to carry bit 826");
+		assert_eq!(flags[826 / 8], 1 << (826 % 8), "bit 826 must be the only bit in its byte");
+		assert!(channel_type.requires_rgb_channel());
+
+		let mut theirs = ChannelTypeFeatures::empty();
+		theirs.set_static_remote_key_required();
+		theirs.set_anchors_zero_fee_htlc_tx_required();
+		theirs.set_rgb_channel_required();
+		let flags = theirs.le_flags();
+		assert_eq!(flags.len(), 104);
+		let set: Vec<usize> = flags
+			.iter()
+			.enumerate()
+			.flat_map(|(i, byte)| (0..8).filter(move |b| byte >> b & 1 == 1).map(move |b| i * 8 + b))
+			.collect();
+		assert_eq!(set, vec![12, 22, 826]);
+
+		let mut init = InitFeatures::empty();
+		init.set_rgb_channel_optional();
+		assert!(init.supports_rgb_channel());
+		assert_eq!(init.le_flags()[827 / 8], 1 << (827 % 8));
+	}
+
+	#[test]
+	fn rgb_recovery_is_a_node_capability_and_never_a_channel_type() {
+		let mut init = InitFeatures::empty();
+		init.set_rgb_recovery_optional();
+		assert!(init.supports_rgb_recovery());
+		assert_eq!(init.le_flags()[829 / 8], 1 << (829 % 8));
+		assert_eq!(829 / 8, 827 / 8, "both bLIPs share byte 103");
+
+		let mut node = NodeFeatures::empty();
+		node.set_rgb_recovery_optional();
+		assert!(node.supports_rgb_recovery());
+
+		assert!(!init.supports_rgb_channel());
+		let mut both = InitFeatures::empty();
+		both.set_rgb_channel_optional();
+		both.set_rgb_recovery_optional();
+		let flags = both.le_flags();
+		assert_eq!(flags.len(), 104);
+		assert_eq!(flags[103], (1 << (827 % 8)) | (1 << (829 % 8)));
+		assert!(!both.requires_unknown_bits());
+	}
+
+	#[test]
+	fn asset_channel_shares_byte_103_and_rides_on_zero_fee_commitments() {
+		assert_eq!(831 / 8, 827 / 8, "asset_channel shares byte 103 with rgb_channel");
+
+		let mut init = InitFeatures::empty();
+		init.set_asset_channel_optional();
+		assert!(init.supports_asset_channel());
+		assert!(!init.requires_asset_channel());
+		assert!(!init.supports_rgb_channel());
+		assert_eq!(init.le_flags().len(), 104);
+		assert_eq!(init.le_flags()[103], 1 << (831 % 8));
+		assert!(!init.requires_unknown_bits());
+
+		let mut node = NodeFeatures::empty();
+		node.set_asset_channel_optional();
+		assert!(node.supports_asset_channel());
+
+		let mut channel_type = ChannelTypeFeatures::empty();
+		channel_type.set_anchor_zero_fee_commitments_required();
+		channel_type.set_asset_channel_required();
+		assert!(channel_type.requires_asset_channel());
+		assert!(!channel_type.supports_rgb_channel());
+		assert!(!channel_type.requires_unknown_bits());
+		let flags = channel_type.le_flags();
+		assert_eq!(flags.len(), 104);
+		let set: Vec<usize> = flags
+			.iter()
+			.enumerate()
+			.flat_map(|(i, byte)| {
+				(0..8).filter(move |b| byte >> b & 1 == 1).map(move |b| i * 8 + b)
+			})
+			.collect();
+		assert_eq!(set, vec![140, 830]);
+
+		let mut all = InitFeatures::empty();
+		all.set_rgb_channel_optional();
+		all.set_rgb_recovery_optional();
+		all.set_asset_channel_optional();
+		assert_eq!(all.le_flags()[103], (1 << (827 % 8)) | (1 << (829 % 8)) | (1 << (831 % 8)));
+		assert!(!all.requires_unknown_bits());
+	}
+
 	use super::*;
 
 	#[test]

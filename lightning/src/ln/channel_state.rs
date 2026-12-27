@@ -212,6 +212,38 @@ impl_writeable_tlv_based!(OutboundHTLCDetails, {
 	(10, is_dust, required),
 });
 
+#[derive(Clone, Debug, PartialEq)]
+/// Asset state of a channel.
+pub struct AssetChannelDetails {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Channel signer identifier.
+	pub channel_keys_id: [u8; 32],
+	/// Negotiated asset terms.
+	pub asset_open: crate::ln::msgs::AssetChannelOpen,
+	/// Funding output when known.
+	pub funding_txo: Option<OutPoint>,
+	/// Whether the funding allocation has been verified.
+	pub funding_verified: bool,
+	/// Settled local balance in asset units.
+	pub local_asset_amount: u64,
+	/// Pending asset HTLCs.
+	pub pending_htlcs: Vec<AssetHtlcDetails>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+/// A pending asset HTLC.
+pub struct AssetHtlcDetails {
+	/// Whether the peer offered this HTLC.
+	pub inbound: bool,
+	/// Identifier within the HTLC direction.
+	pub htlc_id: u64,
+	/// Payment hash.
+	pub payment_hash: PaymentHash,
+	/// Amount in asset units.
+	pub asset_amount: u64,
+}
+
 /// Information needed for constructing an invoice route hint for this channel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CounterpartyForwardingInfo {
@@ -291,6 +323,8 @@ pub struct ChannelDetails {
 	/// Note that this means this value is *not* persistent - it can change once during the
 	/// lifetime of the channel.
 	pub channel_id: ChannelId,
+	/// Channel signer identifier.
+	pub channel_keys_id: [u8; 32],
 	/// Parameters which apply to our counterparty. See individual fields for more information.
 	pub counterparty: ChannelCounterparty,
 	/// The Channel's funding transaction output, if we've negotiated the funding transaction with
@@ -540,6 +574,7 @@ impl ChannelDetails {
 		#[allow(deprecated)] // TODO: Remove once balance_msat is removed.
 		ChannelDetails {
 			channel_id: context.channel_id(),
+			channel_keys_id: context.channel_keys_id(),
 			counterparty: ChannelCounterparty {
 				node_id: context.get_counterparty_node_id(),
 				features: latest_features,
@@ -636,6 +671,7 @@ impl_writeable_tlv_based!(ChannelDetails, {
 	(43, pending_inbound_htlcs, optional_vec),
 	(45, pending_outbound_htlcs, optional_vec),
 	(47, funding_redeem_script, option),
+	(827167, channel_keys_id, (default_value, [0u8; 32])),
 	(_unused, user_channel_id, (static_value,
 		_user_channel_id_low.unwrap_or(0) as u128 | ((_user_channel_id_high.unwrap_or(0) as u128) << 64)
 	)),
@@ -700,6 +736,7 @@ mod tests {
 		#[allow(deprecated)]
 		let channel_details = ChannelDetails {
 			channel_id: ChannelId::new_zero(),
+			channel_keys_id: [0; 32],
 			counterparty: ChannelCounterparty {
 				features: Features::empty(),
 				node_id: PublicKey::from_slice(&[2; 33]).unwrap(),

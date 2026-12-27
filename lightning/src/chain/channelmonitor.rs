@@ -1053,6 +1053,21 @@ impl Readable for IrrevocablyResolvedHTLC {
 	}
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Public data for recovering a counterparty HTLC.
+pub struct CounterpartyHtlcRecoveryDescriptor {
+	/// Commitment output to spend.
+	pub source: BitcoinOutPoint,
+	/// Channel signer identifier.
+	pub channel_keys_id: [u8; 32],
+	/// Funding channel parameters.
+	pub channel_parameters: ChannelTransactionParameters,
+	/// Counterparty commitment point.
+	pub per_commitment_point: PublicKey,
+	/// Offered HTLC at this output.
+	pub htlc: HTLCOutputInCommitment,
+}
+
 /// A ChannelMonitor handles chain events (blocks connected and disconnected) and generates
 /// on-chain transactions to ensure no loss of funds occurs.
 ///
@@ -1733,6 +1748,20 @@ pub(crate) fn write_chanmon_internal<Signer: EcdsaChannelSigner, W: Writer>(
 			_ => channel_monitor.pending_monitor_events.clone(),
 		};
 
+	let counterparty_asset_amounts: Vec<(Txid, Vec<(u32, u64)>)> = channel_monitor
+		.funding
+		.counterparty_claimable_outpoints
+		.iter()
+		.filter_map(|(txid, htlcs)| {
+			let amounts: Vec<(u32, u64)> = htlcs
+				.iter()
+				.enumerate()
+				.filter_map(|(position, (htlc, _))| Some((position as u32, htlc.asset_amount?)))
+				.collect();
+			(!amounts.is_empty()).then(|| (*txid, amounts))
+		})
+		.collect();
+
 	write_tlv_fields!(writer, {
 		(1, channel_monitor.funding_spend_confirmed, option),
 		(3, channel_monitor.htlcs_resolved_on_chain, required_vec),
@@ -1755,6 +1784,7 @@ pub(crate) fn write_chanmon_internal<Signer: EcdsaChannelSigner, W: Writer>(
 		(34, channel_monitor.alternative_funding_confirmed, option),
 		(35, channel_monitor.is_manual_broadcast, required),
 		(37, channel_monitor.funding_seen_onchain, required),
+		(827175, counterparty_asset_amounts, optional_vec),
 	});
 
 	Ok(())
@@ -2240,6 +2270,65 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		self.inner.lock().unwrap().initial_counterparty_commitment_tx()
 	}
 
+	#[rustfmt::skip]
+	/// Returns recovery data for an unspent HTLC on a confirmed, unrevoked commitment.
+	pub fn counterparty_htlc_recovery_descriptor(
+		&self, parent: &Transaction, vout: u32,
+	) -> Option<CounterpartyHtlcRecoveryDescriptor> {
+		let inner = self.inner.lock().unwrap();
+		let txid = parent.compute_txid();
+		if inner.funding_spend_confirmed != Some(txid) { return None; }
+		let funding = get_confirmed_funding_scope!(inner);
+		let params = &funding.channel_parameters;
+		let funding_outpoint = params.funding_outpoint?.into_bitcoin_outpoint();
+		if parent.input.len() != 1 || parent.input[0].previous_output != funding_outpoint {
+			return None;
+		}
+		if funding.current_counterparty_commitment_txid != Some(txid)
+			&& funding.prev_counterparty_commitment_txid != Some(txid) {
+			return None;
+		}
+		let commitment_number = *inner.counterparty_commitment_txn_on_chain.get(&txid)?;
+		if commitment_number >= inner.get_min_seen_secret() { return None; }
+		let per_commitment_point = inner.get_point_for_commitment_number(commitment_number)?;
+		let mut matching_htlcs = funding.counterparty_claimable_outpoints.get(&txid)?.iter()
+			.filter(|(htlc, _)| htlc.transaction_output_index == Some(vout));
+		let htlc = &matching_htlcs.next()?.0;
+		if matching_htlcs.next().is_some() || !htlc.offered { return None; }
+		let output = parent.output.get(vout as usize)?;
+		if output.value != htlc.to_bitcoin_amount() || output.value == Amount::ZERO
+			|| output.value.to_sat() > params.channel_value_satoshis {
+			return None;
+		}
+		let counterparty = &params.counterparty_parameters.as_ref()?.pubkeys;
+		let keys = chan_utils::TxCreationKeys::from_channel_static_keys(
+			&per_commitment_point, counterparty, &params.holder_pubkeys,
+			&inner.onchain_tx_handler.secp_ctx,
+		);
+		let script = chan_utils::get_htlc_redeemscript(htlc, &params.channel_type_features, &keys);
+		if output.script_pubkey != script.to_p2wsh() { return None; }
+		let source = BitcoinOutPoint { txid, vout };
+		if inner.htlcs_resolved_on_chain.iter().any(|resolved|
+			resolved.commitment_tx_output_idx == Some(vout)) {
+			return None;
+		}
+		if inner.onchain_events_awaiting_threshold_conf.iter().any(|entry| {
+			match &entry.event {
+				OnchainEvent::HTLCSpendConfirmation { commitment_tx_output_idx, .. }
+					if *commitment_tx_output_idx == vout => return true,
+				OnchainEvent::HTLCUpdate { commitment_tx_output_idx, .. }
+					if *commitment_tx_output_idx == Some(vout) => return true,
+				_ => {},
+			}
+			entry.transaction.as_ref().map_or(false, |tx|
+				tx.input.iter().any(|input| input.previous_output == source))
+		}) { return None; }
+		Some(CounterpartyHtlcRecoveryDescriptor {
+			source, channel_keys_id: inner.channel_keys_id,
+			channel_parameters: params.clone(), per_commitment_point, htlc: htlc.clone(),
+		})
+	}
+
 	/// Gets all of the counterparty commitment transactions provided by the given update. This
 	/// may be empty if the update doesn't include any new counterparty commitments. Returned
 	/// commitment transactions are unsigned.
@@ -2290,6 +2379,13 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	#[rustfmt::skip]
 	pub fn sign_to_local_justice_tx(&self, justice_tx: Transaction, input_idx: usize, value: u64, commitment_number: u64) -> Result<Transaction, ()> {
 		self.inner.lock().unwrap().sign_to_local_justice_tx(justice_tx, input_idx, value, commitment_number)
+	}
+
+	/// Signs justice claims for a revoked asset commitment.
+	pub fn sign_asset_justice_claims(
+		&self, commitment_tx: &CommitmentTransaction,
+	) -> Result<Vec<Transaction>, ()> {
+		self.inner.lock().unwrap().sign_asset_justice_claims(commitment_tx)
 	}
 
 	pub(crate) fn get_min_seen_secret(&self) -> u64 {
@@ -3533,8 +3629,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			commitment_tx.negotiated_feerate_per_kw(), commitment_tx.to_broadcaster_value_sat(), commitment_tx.to_countersignatory_value_sat()));
 
 		#[cfg(debug_assertions)] {
-			let rebuilt_commitment_tx = self.initial_counterparty_commitment_tx().unwrap();
-			debug_assert_eq!(rebuilt_commitment_tx.trust().txid(), commitment_tx.trust().txid());
+			if let Some(rebuilt_commitment_tx) = self.initial_counterparty_commitment_tx() {
+				debug_assert_eq!(rebuilt_commitment_tx.trust().txid(), commitment_tx.trust().txid());
+			}
 		}
 
 		self.provide_latest_counterparty_commitment_tx(commitment_tx.trust().txid(), Vec::new(), commitment_tx.commitment_number(),
@@ -3850,7 +3947,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// First check if a counterparty commitment transaction has been broadcasted:
 		macro_rules! claim_htlcs {
 			($commitment_number: expr, $txid: expr, $htlcs: expr) => {
-				let htlc_claim_reqs = self.get_counterparty_output_claims_for_preimage(*payment_preimage, funding_spent, $commitment_number, $txid, $htlcs, confirmed_spend_height);
+				let mut htlc_claim_reqs = self.get_counterparty_output_claims_for_preimage(*payment_preimage, funding_spent, $commitment_number, $txid, $htlcs, confirmed_spend_height);
+				self.drop_resolved_asset_claims(&mut htlc_claim_reqs);
 				let conf_target = self.closure_conf_target();
 				self.onchain_tx_handler.update_claims_view_from_requests(
 					htlc_claim_reqs, self.best_block.height, self.best_block.height, broadcaster,
@@ -3902,9 +4000,10 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				// Assume that the broadcasted commitment transaction confirmed in the current best
 				// block. Even if not, its a reasonable metric for the bump criteria on the HTLC
 				// transactions.
-				let (claim_reqs, _) = self.get_broadcasted_holder_claims(
+				let (mut claim_reqs, _) = self.get_broadcasted_holder_claims(
 					funding_spent, holder_commitment_tx, self.best_block.height,
 				);
+				self.drop_resolved_asset_claims(&mut claim_reqs);
 				let conf_target = self.closure_conf_target();
 				self.onchain_tx_handler.update_claims_view_from_requests(
 					claim_reqs, self.best_block.height, self.best_block.height, broadcaster,
@@ -3912,6 +4011,32 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				);
 			}
 		}
+	}
+
+	fn drop_resolved_asset_claims(&self, claims: &mut Vec<PackageTemplate>) {
+		if !self.channel_type_features().supports_asset_channel() {
+			return;
+		}
+		let spent_for_good = |vout: u32| {
+			self.htlcs_resolved_on_chain
+				.iter()
+				.any(|htlc| htlc.commitment_tx_output_idx == Some(vout))
+				|| self.onchain_events_awaiting_threshold_conf.iter().any(|entry| {
+					let spent = match entry.event {
+						OnchainEvent::HTLCSpendConfirmation {
+							commitment_tx_output_idx, ..
+						} => commitment_tx_output_idx == vout,
+						OnchainEvent::HTLCUpdate { commitment_tx_output_idx, .. } => {
+							commitment_tx_output_idx == Some(vout)
+						},
+						_ => false,
+					};
+					spent && self.best_block.height + 1 >= entry.height + ANTI_REORG_DELAY
+				})
+		};
+		claims.retain(|claim| {
+			!claim.outpoints().iter().any(|outpoint| spent_for_good(outpoint.vout))
+		});
 	}
 
 	#[rustfmt::skip]
@@ -4498,7 +4623,30 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						htlc_descriptors: htlcs,
 						tx_lock_time,
 					}));
-				}
+				},
+				ClaimEvent::BumpSignedClaim {
+					package_target_feerate_sat_per_1000_weight, claim_tx, anchor_output_idx,
+					channel_derivation_parameters,
+				} => {
+					let channel_id = self.channel_id;
+					let counterparty_node_id = self.counterparty_node_id;
+					let anchor_descriptor = AnchorDescriptor {
+						channel_derivation_parameters,
+						outpoint: BitcoinOutPoint {
+							txid: claim_tx.compute_txid(),
+							vout: anchor_output_idx,
+						},
+						value: claim_tx.output[anchor_output_idx as usize].value,
+					};
+					ret.push(Event::BumpTransaction(BumpTransactionEvent::SignedAssetClaim {
+						channel_id,
+						counterparty_node_id,
+						claim_id,
+						package_target_feerate_sat_per_1000_weight,
+						claim_tx,
+						anchor_descriptor,
+					}));
+				},
 			}
 		}
 		ret
@@ -4508,13 +4656,17 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		self.initial_counterparty_commitment_tx.clone().or_else(|| {
 			// This provides forward compatibility; an old monitor will not contain the full
 			// transaction; only enough information to rebuild it
-			self.initial_counterparty_commitment_info.map(
+			self.initial_counterparty_commitment_info.and_then(
 				|(
 					their_per_commitment_point,
 					feerate_per_kw,
 					to_broadcaster_value,
 					to_countersignatory_value,
 				)| {
+					let channel_type = &self.funding.channel_parameters.channel_type_features;
+					if channel_type.supports_rgb_channel() || channel_type.supports_asset_channel() {
+						return None;
+					}
 					let nondust_htlcs = vec![];
 					// Since we're expected to only reach here during the initial persistence of a
 					// monitor (i.e., via [`Persist::persist_new_channel`]), we expect to only have
@@ -4530,10 +4682,11 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						to_countersignatory_value,
 						feerate_per_kw,
 						nondust_htlcs,
+						None,
 					);
 					// Take the opportunity to populate this recently introduced field
 					self.initial_counterparty_commitment_tx = Some(commitment_tx.clone());
-					commitment_tx
+					Some(commitment_tx)
 				},
 			)
 		})
@@ -4544,11 +4697,11 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		&self, channel_parameters: &ChannelTransactionParameters, commitment_number: u64,
 		their_per_commitment_point: &PublicKey, to_broadcaster_value: u64,
 		to_countersignatory_value: u64, feerate_per_kw: u32,
-		nondust_htlcs: Vec<HTLCOutputInCommitment>
+		nondust_htlcs: Vec<HTLCOutputInCommitment>, rgb: Option<&dyn crate::ln::chan_utils::RgbCommitmentAnchor>
 	) -> CommitmentTransaction {
 		let channel_parameters = &channel_parameters.as_counterparty_broadcastable();
 		CommitmentTransaction::new(commitment_number, their_per_commitment_point,
-			to_broadcaster_value, to_countersignatory_value, feerate_per_kw, nondust_htlcs, channel_parameters, &self.onchain_tx_handler.secp_ctx)
+			to_broadcaster_value, to_countersignatory_value, feerate_per_kw, nondust_htlcs, channel_parameters, rgb, &self.onchain_tx_handler.secp_ctx)
 	}
 
 	#[rustfmt::skip]
@@ -4581,6 +4734,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						to_countersignatory_value,
 						feerate_per_kw,
 						nondust_htlcs,
+						None,
 					);
 
 					debug_assert_eq!(commitment_tx.trust().txid(), commitment_txid);
@@ -4633,6 +4787,105 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		justice_tx.input[input_idx].witness.push(&[1u8]);
 		justice_tx.input[input_idx].witness.push(revokeable_redeemscript.as_bytes());
 		Ok(justice_tx)
+	}
+
+	fn sign_asset_justice_claims(
+		&mut self, commitment_tx: &CommitmentTransaction,
+	) -> Result<Vec<Transaction>, ()> {
+		let secret = self.get_secret(commitment_tx.commitment_number()).ok_or(())?;
+		let per_commitment_key = SecretKey::from_slice(&secret).map_err(|_| ())?;
+		let secp_ctx = &self.onchain_tx_handler.secp_ctx;
+		let per_commitment_point = PublicKey::from_secret_key(secp_ctx, &per_commitment_key);
+		let revocation_key = RevocationKey::from_basepoint(
+			secp_ctx,
+			&self.holder_revocation_basepoint,
+			&per_commitment_point,
+		);
+		let delayed_key = DelayedPaymentKey::from_basepoint(
+			secp_ctx,
+			&self.counterparty_commitment_params.counterparty_delayed_payment_base_key,
+			&per_commitment_point,
+		);
+		let contest_delay = self.counterparty_commitment_params.on_counterparty_tx_csv;
+		let revokeable_p2wsh =
+			chan_utils::get_revokeable_redeemscript(&revocation_key, contest_delay, &delayed_key)
+				.to_p2wsh();
+
+		let trusted = commitment_tx.trust();
+		let commitment_txid = trusted.txid();
+		let channel_parameters = core::iter::once(&self.funding)
+			.chain(&self.pending_funding)
+			.find(|funding| funding.counterparty_claimable_outpoints.contains_key(&commitment_txid))
+			.map(|funding| funding.channel_parameters.clone())
+			.ok_or(())?;
+		let channel_type = channel_parameters.channel_type_features.clone();
+		if !channel_type.supports_asset_channel() {
+			return Err(());
+		}
+
+		let built = &trusted.built_transaction().transaction;
+		let mut claims = Vec::new();
+		let mut second_stages = Vec::new();
+		if let Some(vout) =
+			built.output.iter().position(|out| out.script_pubkey == revokeable_p2wsh)
+		{
+			let to_local = RevokedOutput::build(
+				per_commitment_point,
+				per_commitment_key,
+				built.output[vout].value,
+				channel_parameters.clone(),
+				0,
+			);
+			let solving = PackageSolvingData::RevokedOutput(to_local);
+			claims.push((commitment_txid, vout as u32, solving));
+		}
+		for htlc in commitment_tx.nondust_htlcs() {
+			let vout = htlc.transaction_output_index.ok_or(())?;
+			let output = RevokedHTLCOutput::build(
+				per_commitment_point,
+				per_commitment_key,
+				htlc.clone(),
+				channel_parameters.clone(),
+				0,
+			);
+			claims.push((commitment_txid, vout, PackageSolvingData::RevokedHTLCOutput(output)));
+
+			let second_stage = chan_utils::build_bare_htlc_transaction(
+				&commitment_txid,
+				0,
+				contest_delay,
+				htlc,
+				&channel_type,
+				&delayed_key,
+				&revocation_key,
+			);
+			let output = RevokedOutput::build(
+				per_commitment_point,
+				per_commitment_key,
+				second_stage.output[0].value,
+				channel_parameters.clone(),
+				0,
+			);
+			let solving = PackageSolvingData::RevokedOutput(output);
+			second_stages.push((second_stage.compute_txid(), 0, solving));
+		}
+
+		let destination_script = self.destination_script.clone();
+		claims
+			.into_iter()
+			.chain(second_stages)
+			.map(|(txid, vout, solving)| {
+				let package = PackageTemplate::build_package(txid, vout, solving, 0);
+				let claim = package
+					.finalize_asset_claim(&mut self.onchain_tx_handler, destination_script.clone())
+					.ok_or(())?;
+				if claim.is_fully_signed() {
+					Ok(claim.0)
+				} else {
+					Err(())
+				}
+			})
+			.collect()
 	}
 
 	/// Can only fail if idx is < get_min_seen_secret
@@ -5004,7 +5257,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		let tx = holder_tx.trust();
 		let mut htlcs = Vec::with_capacity(holder_tx.nondust_htlcs().len());
 		debug_assert_eq!(holder_tx.nondust_htlcs().len(), holder_tx.counterparty_htlc_sigs.len());
-		for (htlc, counterparty_sig) in holder_tx.nondust_htlcs().iter().zip(holder_tx.counterparty_htlc_sigs.iter()) {
+		for (index, (htlc, counterparty_sig)) in holder_tx.nondust_htlcs().iter().zip(holder_tx.counterparty_htlc_sigs.iter()).enumerate() {
 			assert!(htlc.transaction_output_index.is_some(), "Expected transaction output index for non-dust HTLC");
 
 			let preimage = if htlc.offered {
@@ -5027,6 +5280,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				per_commitment_point: tx.per_commitment_point(),
 				feerate_per_kw: tx.negotiated_feerate_per_kw(),
 				htlc: htlc.clone(),
+				rgb_htlc_anchor: tx.rgb_htlc_anchor(index).copied(),
 				preimage,
 				counterparty_sig: *counterparty_sig,
 			});
@@ -6519,7 +6773,9 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 					let transaction_output_index: Option<u32> = Readable::read(reader)?;
 
 					HTLCOutputInCommitment {
-						offered, amount_msat, cltv_expiry, payment_hash, transaction_output_index
+						offered, amount_msat, cltv_expiry, payment_hash, transaction_output_index,
+						rgb_amount: None,
+						asset_amount: None,
 					}
 				}
 			}
@@ -6650,6 +6906,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 		let mut alternative_funding_confirmed = None;
 		let mut is_manual_broadcast = RequiredWrapper(None);
 		let mut funding_seen_onchain = RequiredWrapper(None);
+		let mut counterparty_asset_amounts: Option<Vec<(Txid, Vec<(u32, u64)>)>> = Some(Vec::new());
 		read_tlv_fields!(reader, {
 			(1, funding_spend_confirmed, option),
 			(3, htlcs_resolved_on_chain, optional_vec),
@@ -6672,7 +6929,15 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			(34, alternative_funding_confirmed, option),
 			(35, is_manual_broadcast, (default_value, false)),
 			(37, funding_seen_onchain, (default_value, true)),
+			(827175, counterparty_asset_amounts, optional_vec),
 		});
+		for (txid, amounts) in counterparty_asset_amounts.unwrap_or_default() {
+			let htlcs = counterparty_claimable_outpoints.get_mut(&txid).ok_or(DecodeError::InvalidValue)?;
+			for (position, amount) in amounts {
+				let (htlc, _) = htlcs.get_mut(position as usize).ok_or(DecodeError::InvalidValue)?;
+				htlc.asset_amount = Some(amount);
+			}
+		}
 		// Note that `payment_preimages_with_info` was added (and is always written) in LDK 0.1, so
 		// we can use it to determine if this monitor was last written by LDK 0.1 or later.
 		let written_by_0_1_or_later = payment_preimages_with_info.is_some();
@@ -6927,6 +7192,155 @@ mod tests {
 
 	use std::str::FromStr;
 
+	#[test]
+	#[rustfmt::skip]
+	fn counterparty_htlc_recovery_descriptor_is_read_only_and_fail_closed() {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let channel = create_announced_chan_between_nodes(&nodes, 0, 1);
+		let (_, payment_hash, _, _) = route_payment(&nodes[0], &[&nodes[1]], 3_000_000);
+		let parent = get_local_commitment_txn!(nodes[0], channel.2).remove(0);
+		let txid = parent.compute_txid();
+		let (_, monitor) = <(BlockHash, ChannelMonitor<_>)>::read(
+			&mut io::Cursor::new(&get_monitor!(nodes[1], channel.2).encode()),
+			(&nodes[1].keys_manager.backing, &nodes[1].keys_manager.backing)).unwrap();
+		let (vout, expiry) = {
+			let inner = monitor.inner.lock().unwrap();
+			let htlcs = inner.funding.counterparty_claimable_outpoints.get(&txid).unwrap();
+			let htlc = &htlcs.iter().find(|(h, _)| h.payment_hash == payment_hash).unwrap().0;
+			assert!(htlc.offered);
+			(htlc.transaction_output_index.unwrap(), htlc.cltv_expiry)
+		};
+		assert!(monitor.counterparty_htlc_recovery_descriptor(&parent, vout).is_none());
+		let broadcaster = TestBroadcaster::with_blocks(Arc::clone(&nodes[1].blocks));
+		let height = nodes[1].best_block_info().1 + 1;
+		let mut header = create_dummy_header(nodes[1].best_block_info().0, 0);
+		monitor.block_connected(&header, &[(0, &parent)], height,
+			&broadcaster, &chanmon_cfgs[1].fee_estimator, &nodes[1].logger);
+		assert!(monitor.counterparty_htlc_recovery_descriptor(&parent, vout).is_none());
+		for offset in 1..super::ANTI_REORG_DELAY {
+			header = create_dummy_header(header.block_hash(), offset);
+			monitor.block_connected(&header, &[], height + offset,
+				&broadcaster, &chanmon_cfgs[1].fee_estimator, &nodes[1].logger);
+		}
+		let before = monitor.encode();
+		let broadcasts = broadcaster.txn_broadcasted.lock().unwrap().len();
+		let descriptor = monitor.counterparty_htlc_recovery_descriptor(&parent, vout).unwrap();
+		assert_eq!(descriptor.source, BitcoinOutPoint { txid, vout });
+		assert_eq!(descriptor.htlc.payment_hash, payment_hash);
+		assert_eq!(descriptor.htlc.to_bitcoin_amount(), parent.output[vout as usize].value);
+		assert_eq!(descriptor.channel_parameters.funding_outpoint.unwrap().into_bitcoin_outpoint(),
+			parent.input[0].previous_output);
+		assert_eq!(before, monitor.encode());
+		assert_eq!(broadcasts, broadcaster.txn_broadcasted.lock().unwrap().len());
+		assert!(monitor.counterparty_htlc_recovery_descriptor(&parent, u32::MAX).is_none());
+		let mut wrong_parent = parent.clone();
+		wrong_parent.output[vout as usize].value += Amount::ONE_SAT;
+		assert!(monitor.counterparty_htlc_recovery_descriptor(&wrong_parent, vout).is_none());
+
+		header = create_dummy_header(header.block_hash(), 100);
+		monitor.best_block_updated(&header, expiry + 1,
+			&broadcaster, &chanmon_cfgs[1].fee_estimator, &nodes[1].logger);
+		assert_eq!(monitor.counterparty_htlc_recovery_descriptor(&parent, vout), Some(descriptor.clone()));
+
+		let read_snapshot = |bytes: &[u8]| <(BlockHash, ChannelMonitor<_>)>::read(
+			&mut io::Cursor::new(bytes),
+			(&nodes[1].keys_manager.backing, &nodes[1].keys_manager.backing)).unwrap().1;
+		let previous = read_snapshot(&before);
+		{
+			let mut inner = previous.inner.lock().unwrap();
+			let number = *inner.counterparty_commitment_txn_on_chain.get(&txid).unwrap();
+			inner.funding.current_counterparty_commitment_txid = None;
+			inner.funding.prev_counterparty_commitment_txid = Some(txid);
+			inner.their_cur_per_commitment_points = Some((number + 1,
+				descriptor.per_commitment_point, Some(descriptor.per_commitment_point)));
+		}
+		assert_eq!(previous.counterparty_htlc_recovery_descriptor(&parent, vout), Some(descriptor.clone()));
+
+		let legacy = read_snapshot(&before);
+		legacy.inner.lock().unwrap().funding.counterparty_claimable_outpoints.get_mut(&txid)
+			.unwrap()[0].0.rgb_amount = Some(5_000);
+		let restarted = read_snapshot(&legacy.encode());
+		let recovered = restarted.counterparty_htlc_recovery_descriptor(&parent, vout).unwrap();
+		assert_eq!(recovered.htlc.rgb_amount, None);
+		assert_eq!(recovered, descriptor);
+
+		macro_rules! rejects_snapshot {
+			($inner:ident, $change:block) => {{
+				let (_, copy) = <(BlockHash, ChannelMonitor<_>)>::read(
+					&mut io::Cursor::new(&before),
+					(&nodes[1].keys_manager.backing, &nodes[1].keys_manager.backing)).unwrap();
+				{ let mut $inner = copy.inner.lock().unwrap(); $change }
+				assert!(copy.counterparty_htlc_recovery_descriptor(&parent, vout).is_none());
+			}};
+		}
+		rejects_snapshot!(inner, { inner.funding_spend_confirmed = None; });
+		rejects_snapshot!(inner, {
+			inner.funding.current_counterparty_commitment_txid = None;
+			inner.funding.prev_counterparty_commitment_txid = None;
+		});
+		rejects_snapshot!(inner, { inner.counterparty_commitment_txn_on_chain.clear(); });
+		rejects_snapshot!(inner, { inner.their_cur_per_commitment_points = None; });
+		rejects_snapshot!(inner, {
+			let number = *inner.counterparty_commitment_txn_on_chain.get(&txid).unwrap();
+			inner.commitment_secrets = chan_utils::CounterpartyCommitmentSecrets::new();
+			for index in (number..(1 << 48)).rev() {
+				inner.commitment_secrets.provide_secret(index,
+					chan_utils::build_commitment_secret(&[7; 32], index)).unwrap();
+			}
+		});
+		rejects_snapshot!(inner, { inner.funding.channel_parameters.funding_outpoint = None; });
+		rejects_snapshot!(inner, {
+			inner.funding.channel_parameters.funding_outpoint.as_mut().unwrap().index += 1;
+		});
+		rejects_snapshot!(inner, { inner.funding.channel_parameters.counterparty_parameters = None; });
+		rejects_snapshot!(inner, {
+			let htlcs = inner.funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap();
+			htlcs[0].0.offered = false;
+		});
+		rejects_snapshot!(inner, {
+			let htlcs = inner.funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap();
+			htlcs[0].0.transaction_output_index = None;
+		});
+		rejects_snapshot!(inner, {
+			let htlcs = inner.funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap();
+			htlcs[0].0.amount_msat += 1_000;
+		});
+		rejects_snapshot!(inner, {
+			let htlcs = inner.funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap();
+			htlcs[0].0.payment_hash = PaymentHash([3; 32]);
+		});
+		rejects_snapshot!(inner, {
+			let htlcs = inner.funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap();
+			htlcs.push(htlcs[0].clone());
+		});
+		rejects_snapshot!(inner, {
+			inner.htlcs_resolved_on_chain.push(super::IrrevocablyResolvedHTLC {
+				commitment_tx_output_idx: Some(vout), resolving_txid: None,
+				resolving_tx: None, payment_preimage: None,
+			});
+		});
+		rejects_snapshot!(inner, {
+			inner.onchain_events_awaiting_threshold_conf.push(super::OnchainEventEntry {
+				txid, height, block_hash: Some(header.block_hash()), transaction: None,
+				event: super::OnchainEvent::HTLCSpendConfirmation {
+					commitment_tx_output_idx: vout, preimage: None, on_to_local_output_csv: None,
+				},
+			});
+		});
+		rejects_snapshot!(inner, {
+			inner.onchain_events_awaiting_threshold_conf.push(super::OnchainEventEntry {
+				txid, height, block_hash: Some(header.block_hash()), transaction: None,
+				event: super::OnchainEvent::HTLCUpdate {
+					source: HTLCSource::dummy(), payment_hash, htlc_value_satoshis: Some(3_000),
+					commitment_tx_output_idx: Some(vout),
+				},
+			});
+		});
+	}
+
 	#[rustfmt::skip]
 	fn do_test_funding_spend_refuses_updates(use_local_txn: bool) {
 		// Previously, monitor updates were allowed freely even after a funding-spend transaction
@@ -7059,6 +7473,8 @@ mod tests {
 							cltv_expiry: 0,
 							payment_hash: preimage.1.clone(),
 							transaction_output_index: Some(idx as u32),
+							rgb_amount: None,
+							asset_amount: None,
 						});
 					}
 					res
@@ -7213,6 +7629,8 @@ mod tests {
 					cltv_expiry: 2 << 16,
 					payment_hash: PaymentHash([1; 32]),
 					transaction_output_index: Some($idx as u32),
+					rgb_amount: None,
+					asset_amount: None,
 				};
 				let redeem_script = if *$weight == WEIGHT_REVOKED_OUTPUT { chan_utils::get_revokeable_redeemscript(&RevocationKey::from_basepoint(&secp_ctx, &RevocationBasepoint::from(pubkey), &pubkey), 256, &DelayedPaymentKey::from_basepoint(&secp_ctx, &DelayedPaymentBasepoint::from(pubkey), &pubkey)) } else { chan_utils::get_htlc_redeemscript_with_explicit_keys(&htlc, $opt_anchors, &HtlcKey::from_basepoint(&secp_ctx, &HtlcBasepoint::from(pubkey), &pubkey), &HtlcKey::from_basepoint(&secp_ctx, &HtlcBasepoint::from(pubkey), &pubkey), &RevocationKey::from_basepoint(&secp_ctx, &RevocationBasepoint::from(pubkey), &pubkey)) };
 				let sighash = hash_to_message!(&$sighash_parts.p2wsh_signature_hash($idx, &redeem_script, $amount, EcdsaSighashType::All).unwrap()[..]);

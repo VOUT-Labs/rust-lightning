@@ -755,6 +755,8 @@ mod tests {
 			skimmed_fee_msat: None,
 			blinding_point: None,
 			hold_htlc: None,
+			rgb_amount: None,
+			asset_amount: None,
 		}
 	}
 
@@ -787,6 +789,8 @@ mod tests {
 				node_features: NodeFeatures::empty(),
 				channel_features: ChannelFeatures::empty(),
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 			RouteHop {
 				pubkey: recipient_pk,
@@ -796,6 +800,8 @@ mod tests {
 				node_features: NodeFeatures::empty(),
 				channel_features: ChannelFeatures::empty(),
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			}
 		];
 

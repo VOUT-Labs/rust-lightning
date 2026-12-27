@@ -1386,6 +1386,8 @@ fn forward_prop_fee_above_one_hundred_percent() {
 			fee_msat: 10_001,
 			cltv_expiry_delta: 0,
 			maybe_announced_channel: false,
+			rgb_amount: None,
+			asset_amount: None,
 		}],
 		blinded_tail: Some(BlindedTail {
 			trampoline_hops: vec![],
@@ -1637,6 +1639,8 @@ fn update_add_msg(
 		skimmed_fee_msat: None,
 		blinding_point,
 		hold_htlc: None,
+		rgb_amount: None,
+		asset_amount: None,
 	}
 }
 
@@ -1712,6 +1716,8 @@ fn route_blinding_spec_test_vector() {
 			fee_msat: 100,
 			cltv_expiry_delta: 42,
 			maybe_announced_channel: false,
+			rgb_amount: None,
+			asset_amount: None,
 		}],
 		blinded_tail: Some(BlindedTail {
 			trampoline_hops: vec![],
@@ -1888,6 +1894,8 @@ fn test_combined_trampoline_onion_creation_vectors() {
 				fee_msat: 3_000,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 
 			// Carol
@@ -1899,6 +1907,8 @@ fn test_combined_trampoline_onion_creation_vectors() {
 				fee_msat: 153_000,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 		],
 		blinded_tail: Some(BlindedTail {
@@ -1982,6 +1992,8 @@ fn test_trampoline_inbound_payment_decoding() {
 				fee_msat: 0,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 
 			// Carol
@@ -1993,6 +2005,8 @@ fn test_trampoline_inbound_payment_decoding() {
 				fee_msat: 150_153_000,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 		],
 		blinded_tail: Some(BlindedTail {
@@ -2181,6 +2195,8 @@ fn do_test_trampoline_single_hop_receive(success: bool) {
 					fee_msat: 1000,
 					cltv_expiry_delta: 48,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				},
 
 				// Carol
@@ -2192,6 +2208,8 @@ fn do_test_trampoline_single_hop_receive(success: bool) {
 					fee_msat: 0,
 					cltv_expiry_delta: 48,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				}
 			],
 			blinded_tail: Some(BlindedTail {
@@ -2384,6 +2402,8 @@ fn test_trampoline_unblinded_receive() {
 					fee_msat: 1000,
 					cltv_expiry_delta: 48,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				},
 
 				// Carol
@@ -2395,6 +2415,8 @@ fn test_trampoline_unblinded_receive() {
 					fee_msat: 0,
 					cltv_expiry_delta: 48,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				}
 			],
 			blinded_tail: Some(BlindedTail {
@@ -2527,6 +2549,8 @@ fn test_trampoline_forward_rejection() {
 					fee_msat: 1000,
 					cltv_expiry_delta: 48,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				},
 
 				// Carol
@@ -2538,6 +2562,8 @@ fn test_trampoline_forward_rejection() {
 					fee_msat: 0,
 					cltv_expiry_delta: 48,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				}
 			],
 			blinded_tail: Some(BlindedTail {

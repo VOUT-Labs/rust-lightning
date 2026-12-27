@@ -4262,6 +4262,18 @@ where
 		self.list_funded_channels_with_filter(|&(_, _, ref channel)| channel.context().is_live())
 	}
 
+	/// Returns the settled balance of a funded channel in millisatoshis.
+	pub fn settled_balance_msat(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+	) -> Option<(u64, u64)> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state = per_peer_state.get(counterparty_node_id)?.lock().unwrap();
+		let channel = peer_state.channel_by_id.get(channel_id)?.as_funded()?;
+		let ours = channel.settled_value_to_self_msat()?;
+		let total = channel.funding.get_value_satoshis() * 1000;
+		Some((ours, total - ours))
+	}
+
 	/// Gets the list of channels we have with a given counterparty, in random order.
 	pub fn list_channels_with_counterparty(
 		&self, counterparty_node_id: &PublicKey,
@@ -6717,6 +6729,93 @@ where
 		self.update_partial_channel_config(counterparty_node_id, channel_ids, &(*config).into())
 	}
 
+	/// Records a channel's base RGB balances.
+	pub fn set_rgb_channel_amounts(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId, local_amount: u64,
+		remote_amount: u64,
+	) -> Result<(), APIError> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			APIError::ChannelUnavailable {
+				err: format!(
+					"Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"
+				),
+			}
+		})?;
+		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+		let peer_state = &mut *peer_state_lock;
+		let channel = peer_state.channel_by_id.get_mut(channel_id).ok_or_else(|| {
+			APIError::ChannelUnavailable {
+				err: format!("Channel with id {channel_id} not found for the passed counterparty node_id {counterparty_node_id}"),
+			}
+		})?;
+		channel.context_mut().set_rgb_base_amounts(local_amount, remote_amount);
+		Ok(())
+	}
+
+	/// Lists the node's RGB channels.
+	pub fn rgb_channels(&self) -> Vec<([u8; 32], Vec<u8>, Option<(u64, u64)>)> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let mut channels = Vec::new();
+		for peer_state_mutex in per_peer_state.values() {
+			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+			for channel in peer_state_lock.channel_by_id.values_mut() {
+				let context = channel.context();
+				if let Some(rgb_context_data) = context.rgb_context_data.as_ref() {
+					channels.push((
+						context.channel_keys_id(),
+						rgb_context_data.clone(),
+						context.rgb_base_amounts,
+					));
+				}
+			}
+		}
+		channels
+	}
+
+	/// Lists the node's asset channels.
+	pub fn asset_channels(&self) -> Vec<crate::ln::channel_state::AssetChannelDetails> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let mut channels = Vec::new();
+		for peer_state_mutex in per_peer_state.values() {
+			let peer_state_lock = peer_state_mutex.lock().unwrap();
+			for channel in peer_state_lock.channel_by_id.values() {
+				channels.extend(channel.context().asset_channel_details(channel.funding()));
+			}
+		}
+		channels
+	}
+
+	/// Records external verification of the channel's asset funding.
+	pub fn confirm_asset_funding(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+	) -> Result<(), APIError> {
+		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			APIError::ChannelUnavailable {
+				err: format!(
+					"Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"
+				),
+			}
+		})?;
+		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+		let peer_state = &mut *peer_state_lock;
+		let channel = peer_state
+			.channel_by_id
+			.get_mut(channel_id)
+			.and_then(Channel::as_funded_mut)
+			.ok_or_else(|| APIError::ChannelUnavailable {
+				err: format!("Funded channel with id {channel_id} not found for the passed counterparty node_id {counterparty_node_id}"),
+			})?;
+		if !channel.context.confirm_asset_funding() {
+			return Err(APIError::APIMisuseError {
+				err: format!("Channel {channel_id} is not an asset channel"),
+			});
+		}
+		Ok(())
+	}
+
 	/// Attempts to forward an intercepted HTLC over the provided channel id and with the provided
 	/// amount to forward. Should only be called in response to an [`HTLCIntercepted`] event.
 	///
@@ -7014,6 +7113,21 @@ where
 					},
 					// The incoming channel no longer exists, HTLCs should be resolved onchain instead.
 					None => continue 'outer_loop,
+				}
+
+				if next_packet_details_opt.is_some() && update_add_htlc.asset_amount.is_some() {
+					let reason = LocalHTLCFailureReason::RequiredChannelFeature;
+					let htlc_fail = self.htlc_failure_from_update_add_err(
+						&update_add_htlc,
+						&incoming_counterparty_node_id,
+						reason,
+						is_intro_node_blinded_forward,
+						&shared_secret,
+					);
+					let failure_type =
+						get_htlc_failure_type(outgoing_scid_opt, update_add_htlc.payment_hash);
+					htlc_fails.push((htlc_fail, failure_type, reason.into()));
+					continue;
 				}
 
 				// Now process the HTLC on the outgoing channel if it's a forward.
@@ -15787,6 +15901,9 @@ pub fn provided_init_features(config: &UserConfig) -> InitFeatures {
 	features.set_simple_close_optional();
 	features.set_quiescence_optional();
 	features.set_splicing_optional();
+	if config.advertise_rgb_channel {
+		features.set_rgb_channel_optional();
+	}
 
 	if config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx {
 		features.set_anchors_zero_fee_htlc_tx_optional();
@@ -15798,6 +15915,9 @@ pub fn provided_init_features(config: &UserConfig) -> InitFeatures {
 
 	if config.channel_handshake_config.negotiate_anchor_zero_fee_commitments {
 		features.set_anchor_zero_fee_commitments_optional();
+		if config.advertise_asset_channel {
+			features.set_asset_channel_optional();
+		}
 	}
 
 	if config.enable_htlc_hold {

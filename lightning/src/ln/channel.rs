@@ -40,14 +40,15 @@ use crate::events::{ClosureReason, FundingInfo};
 use crate::ln::chan_utils;
 use crate::ln::chan_utils::{
 	get_commitment_transaction_number_obscure_factor, max_htlcs, second_stage_tx_fees_sat,
-	selected_commitment_sat_per_1000_weight, ChannelPublicKeys, ChannelTransactionParameters,
-	ClosingTransaction, CommitmentTransaction, CounterpartyChannelTransactionParameters,
-	CounterpartyCommitmentSecrets, HTLCOutputInCommitment, HolderCommitmentTransaction,
-	BASE_INPUT_WEIGHT, EMPTY_SCRIPT_SIG_WEIGHT, FUNDING_TRANSACTION_WITNESS_WEIGHT,
+	selected_commitment_sat_per_1000_weight, AssetClosingInput, AssetCommitmentInput,
+	ChannelPublicKeys, ChannelTransactionParameters, ClosingTransaction, CommitmentTransaction,
+	CounterpartyChannelTransactionParameters, CounterpartyCommitmentSecrets,
+	HTLCOutputInCommitment, HolderCommitmentTransaction, RgbClosingAnchor, BASE_INPUT_WEIGHT,
+	COMMITMENT_TX_RGB_OPRET_WEIGHT, EMPTY_SCRIPT_SIG_WEIGHT, FUNDING_TRANSACTION_WITNESS_WEIGHT,
 };
 use crate::ln::channel_state::{
-	ChannelShutdownState, CounterpartyForwardingInfo, InboundHTLCDetails, InboundHTLCStateDetails,
-	OutboundHTLCDetails, OutboundHTLCStateDetails,
+	AssetChannelDetails, AssetHtlcDetails, ChannelShutdownState, CounterpartyForwardingInfo,
+	InboundHTLCDetails, InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails,
 };
 use crate::ln::channelmanager::{
 	self, ChannelReadyOrder, FundingConfirmedMessage, HTLCFailureMsg, HTLCSource,
@@ -73,7 +74,11 @@ use crate::ln::LN_MAX_MSG_LEN;
 use crate::offers::static_invoice::StaticInvoice;
 use crate::routing::gossip::NodeId;
 use crate::sign::ecdsa::EcdsaChannelSigner;
-use crate::sign::tx_builder::{HTLCAmountDirection, NextCommitmentStats, SpecTxBuilder, TxBuilder};
+use crate::ln::rgb::RgbChannelState;
+use crate::sign::tx_builder::{
+	HTLCAmountDirection, NextCommitmentStats, RgbClosingInput, RgbCommitmentInput, SpecTxBuilder,
+	TxBuilder,
+};
 use crate::sign::{ChannelSigner, EntropySource, NodeSigner, Recipient, SignerProvider};
 use crate::types::features::{ChannelTypeFeatures, InitFeatures};
 use crate::types::payment::{PaymentHash, PaymentPreimage};
@@ -301,6 +306,8 @@ struct InboundHTLCOutput {
 	cltv_expiry: u32,
 	payment_hash: PaymentHash,
 	state: InboundHTLCState,
+	rgb_amount: Option<u64>,
+	asset_amount: Option<u64>,
 }
 
 #[cfg_attr(test, derive(Clone, Debug, PartialEq))]
@@ -427,6 +434,8 @@ struct OutboundHTLCOutput {
 	skimmed_fee_msat: Option<u64>,
 	send_timestamp: Option<Duration>,
 	hold_htlc: Option<()>,
+	rgb_amount: Option<u64>,
+	asset_amount: Option<u64>,
 }
 
 /// See AwaitingRemoteRevoke ChannelState for more info
@@ -3145,6 +3154,16 @@ where
 	/// This field is cleared once our counterparty sends a `channel_ready` or upon splice funding
 	/// promotion.
 	pub interactive_tx_signing_session: Option<InteractiveTxSigningSession>,
+
+	pub rgb_context_data: Option<Vec<u8>>,
+
+	pub rgb_base_amounts: Option<(u64, u64)>,
+
+	pub asset_open: Option<msgs::AssetChannelOpen>,
+
+	asset_local_amount: Option<u64>,
+
+	asset_funding_verified: bool,
 }
 
 /// A channel struct implementing this trait can receive an initial counterparty commitment
@@ -3509,6 +3528,14 @@ where
 		debug_assert!(our_funding_satoshis == 0 || msg_push_msat == 0);
 		let value_to_self_msat = our_funding_satoshis * 1000 + msg_push_msat;
 
+		if let Some(asset_open) = &open_channel_fields.asset_open {
+			check_asset_channel_terms(
+				asset_open, value_to_self_msat,
+				&[open_channel_fields.dust_limit_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS],
+				&[holder_selected_channel_reserve_satoshis, msg_channel_reserve_satoshis],
+			).map_err(ChannelError::close)?;
+		}
+
 		// check if the funder's amount for the initial commitment tx is sufficient
 		// for full fee payment plus a few HTLCs to ensure the channel will be useful.
 		let funders_amount_msat = open_channel_fields.funding_satoshis * 1000 - msg_push_msat;
@@ -3613,6 +3640,12 @@ where
 		};
 		let channel_context = ChannelContext {
 			user_id,
+
+			rgb_context_data: open_channel_fields.rgb_context_data.clone(),
+			rgb_base_amounts: None,
+			asset_open: open_channel_fields.asset_open,
+			asset_local_amount: open_channel_fields.asset_open.map(|_| 0),
+			asset_funding_verified: false,
 
 			config: LegacyChannelConfig {
 				options: config.channel_config.clone(),
@@ -3771,6 +3804,21 @@ where
 			return Err(APIError::APIMisuseError {err: format!("Configured with an unreasonable our_to_self_delay ({}) putting user funds at risks", holder_selected_contest_delay)});
 		}
 
+		if config.asset_open.is_some() {
+			if config.rgb_context_data.is_some() {
+				return Err(APIError::APIMisuseError { err: "A channel cannot be both an asset channel and an RGB channel".to_owned() });
+			}
+			if !config.advertise_asset_channel
+				|| !config.channel_handshake_config.negotiate_anchor_zero_fee_commitments
+			{
+				return Err(APIError::APIMisuseError { err: "Opening an asset channel requires advertise_asset_channel and negotiate_anchor_zero_fee_commitments".to_owned() });
+			}
+		}
+		if let Some(asset_open) = &config.asset_open {
+			check_asset_channel_terms(asset_open, push_msat, &[MIN_CHAN_DUST_LIMIT_SATOSHIS], &[holder_selected_channel_reserve_satoshis])
+				.map_err(|err| APIError::APIMisuseError { err })?;
+		}
+
 		let channel_type = get_initial_channel_type(&config, their_features);
 		debug_assert!(!channel_type.supports_any_optional_bits());
 		debug_assert!(!channel_type.requires_unknown_bits_from(&channelmanager::provided_channel_type_features(&config)));
@@ -3853,6 +3901,12 @@ where
 		};
 		let channel_context = Self {
 			user_id,
+
+			rgb_context_data: config.rgb_context_data.clone(),
+			rgb_base_amounts: None,
+			asset_open: config.asset_open,
+			asset_local_amount: config.asset_open.map(|open| open.funding_asset_amount),
+			asset_funding_verified: true,
 
 			config: LegacyChannelConfig {
 				options: config.channel_config.clone(),
@@ -3989,6 +4043,210 @@ where
 	/// Allowed in any state (including after shutdown)
 	pub fn get_outbound_forwarding_fee_base_msat(&self) -> u32 {
 		self.config.options.forwarding_fee_base_msat
+	}
+
+	fn rgb_commitment_input(
+		&self, funding: &FundingScope, rgb_claimed_by_us: u64, rgb_claimed_by_them: u64,
+	) -> Option<RgbCommitmentInput<'_>> {
+		if !funding.get_channel_type().supports_rgb_channel() {
+			return None;
+		}
+		let (local_amount, remote_amount) = match self.rgb_base_amounts {
+			Some(amounts) => amounts,
+			None => self.holder_signer.as_ref().rgb_channel_amounts(&crate::ln::rgb::RgbChannelOpening {
+				rgb_context_data: self.rgb_context_data.as_deref()?,
+				funding_outpoint: funding.get_funding_txo()?.into_bitcoin_outpoint(),
+				is_outbound: funding.is_outbound(),
+			})?,
+		};
+		let local_offset =
+			(rgb_claimed_by_us as i64).saturating_sub(rgb_claimed_by_them as i64);
+		Some(RgbCommitmentInput {
+			state: RgbChannelState { local_amount, remote_amount, local_offset },
+			signer: self.holder_signer.as_ref(),
+		})
+	}
+
+	fn require_rgb_anchor(&self, funding: &FundingScope) -> Result<(), ChannelError> {
+		if !funding.get_channel_type().supports_rgb_channel() {
+			return Ok(());
+		}
+		if self.rgb_commitment_input(funding, 0, 0).is_none() {
+			return Err(ChannelError::close(
+				"this node cannot anchor the RGB channel it was offered".to_owned(),
+			));
+		}
+		Ok(())
+	}
+
+	fn rgb_closing_input(&self, funding: &FundingScope) -> Option<RgbClosingInput<'_>> {
+		if !funding.get_channel_type().supports_rgb_channel() {
+			return None;
+		}
+		let (local_amount, remote_amount) = match self.rgb_base_amounts {
+			Some(amounts) => amounts,
+			None => self.holder_signer.as_ref().rgb_channel_amounts(&crate::ln::rgb::RgbChannelOpening {
+				rgb_context_data: self.rgb_context_data.as_deref()?,
+				funding_outpoint: funding.get_funding_txo()?.into_bitcoin_outpoint(),
+				is_outbound: funding.is_outbound(),
+			})?,
+		};
+		Some(RgbClosingInput {
+			local_amount,
+			remote_amount,
+			signer: self.holder_signer.as_ref(),
+		})
+	}
+
+	fn asset_anchor_signer(&self, funding: &FundingScope) -> Option<&dyn ChannelSigner> {
+		funding.get_channel_type().supports_asset_channel().then(|| self.holder_signer.as_ref())
+	}
+
+	pub(crate) fn confirm_asset_funding(&mut self) -> bool {
+		if self.asset_open.is_none() {
+			return false;
+		}
+		self.asset_funding_verified = true;
+		true
+	}
+
+	pub(crate) fn asset_channel_details(
+		&self, funding: &FundingScope,
+	) -> Option<AssetChannelDetails> {
+		let inbound = self
+			.pending_inbound_htlcs
+			.iter()
+			.map(|htlc| (true, htlc.htlc_id, htlc.payment_hash, htlc.asset_amount));
+		let outbound = self
+			.pending_outbound_htlcs
+			.iter()
+			.map(|htlc| (false, htlc.htlc_id, htlc.payment_hash, htlc.asset_amount));
+		Some(AssetChannelDetails {
+			channel_id: self.channel_id,
+			channel_keys_id: self.channel_keys_id,
+			asset_open: self.asset_open?,
+			funding_txo: funding.get_funding_txo(),
+			funding_verified: self.asset_funding_verified,
+			local_asset_amount: self.asset_local_amount?,
+			pending_htlcs: inbound
+				.chain(outbound)
+				.filter_map(|(inbound, htlc_id, payment_hash, asset_amount)| {
+					Some(AssetHtlcDetails {
+						inbound,
+						htlc_id,
+						payment_hash,
+						asset_amount: asset_amount?,
+					})
+				})
+				.collect(),
+		})
+	}
+
+	fn asset_commitment_input(
+		&self, funding: &FundingScope, local: bool, generated_by_local: bool,
+	) -> Option<AssetCommitmentInput<'_>> {
+		let signer = self.asset_anchor_signer(funding)?;
+		let asset_open = self.asset_open.as_ref().expect("an asset channel has its asset terms");
+		let (broadcaster_amount, countersignatory_amount) = self
+			.asset_balances(local, generated_by_local, None)
+			.expect("an asset channel always knows its settled asset balance")
+			.expect("every asset HTLC was admitted within the balance it takes from");
+		Some(AssetCommitmentInput {
+			signer,
+			asset_open,
+			broadcaster_amount,
+			countersignatory_amount,
+		})
+	}
+
+	fn asset_closing_input(&self, funding: &FundingScope) -> Option<AssetClosingInput<'_>> {
+		let signer = self.asset_anchor_signer(funding)?;
+		let asset_open = self.asset_open.as_ref()?;
+		let holder_amount = self.asset_local_amount?;
+		let counterparty_amount = asset_open.funding_asset_amount.checked_sub(holder_amount)?;
+		Some(AssetClosingInput { signer, asset_open, holder_amount, counterparty_amount })
+	}
+
+	fn asset_balances(
+		&self, local: bool, generated_by_local: bool, candidate: Option<(bool, u64)>,
+	) -> Option<Result<(u64, u64), ()>> {
+		let total = self.asset_open.as_ref()?.funding_asset_amount as i128;
+		let mut ours = self.asset_local_amount? as i128;
+		let mut theirs = total - ours;
+		for htlc in self.pending_inbound_htlcs.iter() {
+			let amount = htlc.asset_amount.unwrap_or(0) as i128;
+			if htlc.state.included_in_commitment(generated_by_local) {
+				theirs -= amount;
+			} else if htlc.state.preimage().is_some() {
+				theirs -= amount;
+				ours += amount;
+			}
+		}
+		for htlc in self.pending_outbound_htlcs.iter() {
+			let amount = htlc.asset_amount.unwrap_or(0) as i128;
+			if htlc.state.included_in_commitment(generated_by_local) {
+				ours -= amount;
+			} else if htlc.state.preimage().is_some() {
+				ours -= amount;
+				theirs += amount;
+			}
+		}
+		match candidate {
+			Some((true, amount)) => ours -= amount as i128,
+			Some((false, amount)) => theirs -= amount as i128,
+			None => {},
+		}
+		let (broadcaster, countersignatory) = if local { (ours, theirs) } else { (theirs, ours) };
+		Some(match (u64::try_from(broadcaster), u64::try_from(countersignatory)) {
+			(Ok(broadcaster), Ok(countersignatory)) => Ok((broadcaster, countersignatory)),
+			_ => Err(()),
+		})
+	}
+
+	fn check_asset_htlc(
+		&self, funding: &FundingScope, outbound: bool, amount_msat: u64, asset_amount: Option<u64>,
+	) -> Result<(), String> {
+		let asset_open =
+			match (funding.get_channel_type().supports_asset_channel(), &self.asset_open) {
+				(true, Some(asset_open)) => asset_open,
+				_ if asset_amount.is_some() => {
+					return Err("An asset amount can only be carried by an asset channel".to_owned())
+				},
+				_ => return Ok(()),
+			};
+		let asset_amount = match asset_amount {
+			Some(amount) if amount > 0 => amount,
+			_ => {
+				return Err(
+					"Every HTLC of an asset channel must carry a nonzero asset amount".to_owned()
+				)
+			},
+		};
+		if amount_msat != asset_open.carrier_sat * 1000 {
+			return Err(format!(
+				"An asset channel's HTLC must carry exactly its carrier ({} msat), not {} msat",
+				asset_open.carrier_sat * 1000,
+				amount_msat
+			));
+		}
+		for (local, generated_by_local) in [(true, false), (false, true)] {
+			if let Some(Err(())) =
+				self.asset_balances(local, generated_by_local, Some((outbound, asset_amount)))
+			{
+				return Err(format!(
+					"An asset HTLC of {asset_amount} exceeds its payer's asset balance"
+				));
+			}
+		}
+		Ok(())
+	}
+
+	pub fn set_rgb_base_amounts(&mut self, local_amount: u64, remote_amount: u64) {
+		self.rgb_base_amounts = Some((local_amount, remote_amount));
+	}
+
+	pub fn channel_keys_id(&self) -> [u8; 32] {
+		self.channel_keys_id
 	}
 
 	/// Returns true if we've ever received a message from the remote end for this Channel
@@ -4259,6 +4517,12 @@ where
 		}
 		if common_fields.minimum_depth > peer_limits.max_minimum_depth {
 			return Err(ChannelError::close(format!("We consider the minimum depth to be unreasonably large. Expected minimum: ({}). Actual: ({})", peer_limits.max_minimum_depth, common_fields.minimum_depth)));
+		}
+		if let Some(asset_open) = &self.asset_open {
+			let pushed_msat = funding.get_value_satoshis() * 1000 - funding.value_to_self_msat;
+			check_asset_channel_terms(
+				asset_open, pushed_msat, &[common_fields.dust_limit_satoshis], &[channel_reserve_satoshis],
+			).map_err(ChannelError::close)?;
 		}
 
 		let counterparty_shutdown_scriptpubkey = if their_features.supports_upfront_shutdown_script() {
@@ -4620,7 +4884,7 @@ where
 				(InboundHTLCState::LocalRemoved(Fulfill(_, _)), false) => true,
 				_ => false,
 			})
-			.map(|InboundHTLCOutput { amount_msat, .. }| amount_msat)
+			.map(|htlc| fulfilled_msat(htlc.amount_msat, htlc.asset_amount))
 			.sum();
 		let outbound_claimed_htlc_msat: u64 = self
 			.pending_outbound_htlcs
@@ -4632,7 +4896,7 @@ where
 				(OutboundHTLCState::AwaitingRemovedRemoteRevoke(Success(_, _)), _) => true,
 				_ => false,
 			})
-			.map(|OutboundHTLCOutput { amount_msat, .. }| amount_msat)
+			.map(|htlc| fulfilled_msat(htlc.amount_msat, htlc.asset_amount))
 			.sum();
 
 		funding
@@ -4976,6 +5240,13 @@ where
 			false,
 			logger,
 		);
+		if funding.get_channel_type().supports_asset_channel()
+			&& commitment_data.tx.asset_anchor().is_none()
+		{
+			return Err(ChannelError::close(
+				"an asset channel's commitment cannot be accepted without its anchor".to_owned(),
+			));
+		}
 		let commitment_txid = {
 			let trusted_tx = commitment_data.tx.trust();
 			let bitcoin_tx = trusted_tx.built_transaction();
@@ -5017,8 +5288,8 @@ where
 		}
 
 		let holder_keys = commitment_data.tx.trust().keys();
-		for (htlc, counterparty_sig) in
-			commitment_data.tx.nondust_htlcs().iter().zip(msg.htlc_signatures.iter())
+		for (index, (htlc, counterparty_sig)) in
+			commitment_data.tx.nondust_htlcs().iter().zip(msg.htlc_signatures.iter()).enumerate()
 		{
 			assert!(htlc.transaction_output_index.is_some());
 			let htlc_tx = chan_utils::build_htlc_transaction(
@@ -5029,18 +5300,12 @@ where
 				funding.get_channel_type(),
 				&holder_keys.broadcaster_delayed_payment_key,
 				&holder_keys.revocation_key,
+				commitment_data.tx.rgb_htlc_anchor(index),
 			);
 
 			let htlc_redeemscript =
 				chan_utils::get_htlc_redeemscript(&htlc, funding.get_channel_type(), &holder_keys);
-			let channel_type = funding.get_channel_type();
-			let htlc_sighashtype = if channel_type.supports_anchors_zero_fee_htlc_tx()
-				|| channel_type.supports_anchor_zero_fee_commitments()
-			{
-				EcdsaSighashType::SinglePlusAnyoneCanPay
-			} else {
-				EcdsaSighashType::All
-			};
+			let htlc_sighashtype = chan_utils::htlc_tx_sighash_type(funding.get_channel_type());
 			let htlc_sighash = hash_to_message!(
 				&sighash::SighashCache::new(&htlc_tx)
 					.p2wsh_signature_hash(
@@ -5310,6 +5575,8 @@ where
 		let mut htlcs_included: Vec<(HTLCOutputInCommitment, Option<&HTLCSource>)> = Vec::with_capacity(num_htlcs);
 		let mut value_to_self_claimed_msat = 0;
 		let mut value_to_remote_claimed_msat = 0;
+		let mut rgb_claimed_by_us: u64 = 0;
+		let mut rgb_claimed_by_them: u64 = 0;
 
 		log_trace!(logger, "Building commitment transaction number {} (really {} xor {}) for channel {} for {}, generated by {} with fee {}...",
 			commitment_number, (INITIAL_COMMITMENT_NUMBER - commitment_number),
@@ -5325,6 +5592,8 @@ where
 					cltv_expiry: $htlc.cltv_expiry,
 					payment_hash: $htlc.payment_hash,
 					transaction_output_index: None,
+					rgb_amount: $htlc.rgb_amount,
+					asset_amount: $htlc.asset_amount,
 				}
 			}
 		}
@@ -5347,7 +5616,8 @@ where
 				log_trace!(logger, "   ...not including inbound HTLC {} (hash {}) with value {} due to state ({})", htlc.htlc_id, htlc.payment_hash, htlc.amount_msat, htlc.state);
 				if let Some(preimage) = htlc.state.preimage() {
 					inbound_htlc_preimages.push(preimage);
-					value_to_self_claimed_msat += htlc.amount_msat;
+					value_to_self_claimed_msat += fulfilled_msat(htlc.amount_msat, htlc.asset_amount);
+					rgb_claimed_by_us = rgb_claimed_by_us.saturating_add(htlc.rgb_amount.unwrap_or(0));
 				}
 			}
 		};
@@ -5362,7 +5632,8 @@ where
 			} else {
 				log_trace!(logger, "   ...not including outbound HTLC {} (hash {}) with value {} due to state ({})", htlc.htlc_id, htlc.payment_hash, htlc.amount_msat, htlc.state);
 				if htlc.state.preimage().is_some() {
-					value_to_remote_claimed_msat += htlc.amount_msat;
+					value_to_remote_claimed_msat += fulfilled_msat(htlc.amount_msat, htlc.asset_amount);
+					rgb_claimed_by_them = rgb_claimed_by_them.saturating_add(htlc.rgb_amount.unwrap_or(0));
 				}
 			}
 		};
@@ -5373,7 +5644,7 @@ where
 
 		let value_to_self_msat = (funding.value_to_self_msat + value_to_self_claimed_msat).checked_sub(value_to_remote_claimed_msat).unwrap();
 
-		let (tx, stats) = SpecTxBuilder {}.build_commitment_transaction(
+		let (tx, stats) = SpecTxBuilder {}.build_anchored_commitment_transaction(
 			local,
 			commitment_number,
 			per_commitment_point,
@@ -5383,6 +5654,8 @@ where
 			htlcs_included.iter().map(|(htlc, _source)| htlc).cloned().collect(),
 			feerate_per_kw,
 			broadcaster_dust_limit_sat,
+			self.rgb_commitment_input(funding, rgb_claimed_by_us, rgb_claimed_by_them),
+			self.asset_commitment_input(funding, local, generated_by_local),
 			logger,
 		);
 		#[cfg(any(test, fuzzing))]
@@ -6213,6 +6486,12 @@ where
 		{
 			return Err(());
 		}
+		if user_config.rgb_context_data.is_some() || funding.get_channel_type().supports_rgb_channel() {
+			return Err(());
+		}
+		if funding.get_channel_type().supports_asset_channel() {
+			return Err(());
+		}
 		if funding.get_channel_type() == &ChannelTypeFeatures::only_static_remote_key() {
 			// We've exhausted our options
 			return Err(());
@@ -6979,6 +7258,24 @@ where
 		&self.context
 	}
 
+	pub fn settled_value_to_self_msat(&self) -> Option<u64> {
+		let context = &self.context;
+		let quiet = match &context.channel_state {
+			ChannelState::ChannelReady(flags) => {
+				!flags.is_set(ChannelReadyFlags::AWAITING_REMOTE_REVOKE)
+					&& !flags.is_set(FundedStateFlags::MONITOR_UPDATE_IN_PROGRESS.into())
+			},
+			_ => false,
+		};
+		let settled = quiet
+			&& context.pending_inbound_htlcs.is_empty()
+			&& context.pending_outbound_htlcs.is_empty()
+			&& context.holding_cell_htlc_updates.is_empty()
+			&& context.pending_update_fee.is_none()
+			&& context.holding_cell_update_fee.is_none();
+		settled.then(|| self.funding.get_value_to_self_msat())
+	}
+
 	pub fn force_shutdown(&mut self, closure_reason: ClosureReason) -> ShutdownResult {
 		let splice_funding_failed = self.maybe_fail_splice_negotiation();
 
@@ -7214,6 +7511,15 @@ where
 				spk.len() as u64)                              // scriptpubkey
 				* 4; // witness multiplier
 		}
+		if self.funding.get_channel_type().supports_rgb_channel() {
+			ret += COMMITMENT_TX_RGB_OPRET_WEIGHT;
+		}
+		if self.funding.get_channel_type().supports_asset_channel() {
+			let probe = self.build_closing_transaction(0, false).ok();
+			if let Some(anchor) = probe.as_ref().and_then(|(closing, _)| closing.asset_anchor()) {
+				ret += chan_utils::build_asset_anchor_output(anchor).size() as u64 * 4;
+			}
+		}
 		ret
 	}
 
@@ -7247,9 +7553,16 @@ where
 				value_to_counterparty
 			)));
 		}
-		if skip_remote_output
-			|| value_to_counterparty as u64 <= self.context.holder_dust_limit_satoshis
-		{
+		let asset_channel = self.funding.get_channel_type().supports_asset_channel();
+		let dust = |value: i64| {
+			let value = value as u64;
+			if asset_channel {
+				value < self.context.holder_dust_limit_satoshis
+			} else {
+				value <= self.context.holder_dust_limit_satoshis
+			}
+		};
+		if skip_remote_output || dust(value_to_counterparty) {
 			value_to_counterparty = 0;
 		}
 
@@ -7260,7 +7573,7 @@ where
 				value_to_holder
 			)));
 		}
-		if value_to_holder as u64 <= self.context.holder_dust_limit_satoshis {
+		if dust(value_to_holder) {
 			value_to_holder = 0;
 		}
 
@@ -7270,13 +7583,30 @@ where
 			self.context.counterparty_shutdown_scriptpubkey.clone().unwrap();
 		let funding_outpoint = self.funding_outpoint().into_bitcoin_outpoint();
 
-		let closing_transaction = ClosingTransaction::new(
+		let rgb = self.context.rgb_closing_input(&self.funding);
+		let closing_transaction = ClosingTransaction::new_anchored(
 			value_to_holder as u64,
 			value_to_counterparty as u64,
 			holder_shutdown_script,
 			counterparty_shutdown_script,
 			funding_outpoint,
+			rgb.as_ref().map(|input| input as &dyn RgbClosingAnchor),
+			self.context.asset_closing_input(&self.funding),
 		);
+		if self.funding.get_channel_type().supports_rgb_channel()
+			&& closing_transaction.rgb_commitment().is_none()
+		{
+			return Err(ChannelError::close(
+				"an RGB channel cannot be closed without its RGB anchor".to_owned(),
+			));
+		}
+		if self.funding.get_channel_type().supports_asset_channel()
+			&& closing_transaction.asset_anchor().is_none()
+		{
+			return Err(ChannelError::close(
+				"an asset channel cannot be closed without its anchor".to_owned(),
+			));
+		}
 		Ok((closing_transaction, total_fee_satoshis))
 	}
 
@@ -7784,6 +8114,8 @@ where
 		core::iter::once(&self.funding)
 			.chain(self.pending_funding().iter())
 			.try_for_each(|funding| self.context.validate_update_add_htlc(funding, msg, fee_estimator))?;
+		self.context.check_asset_htlc(&self.funding, false, msg.amount_msat, msg.asset_amount)
+			.map_err(ChannelError::close)?;
 
 		// Now update local state:
 		self.context.next_counterparty_htlc_id += 1;
@@ -7795,6 +8127,8 @@ where
 			state: InboundHTLCState::RemoteAnnounced(InboundHTLCResolution::Pending {
 				update_add_htlc: msg.clone(),
 			}),
+			rgb_amount: msg.rgb_amount,
+			asset_amount: msg.asset_amount,
 		});
 		Ok(())
 	}
@@ -8673,6 +9007,8 @@ where
 		let mut static_invoices = Vec::new();
 		let mut require_commitment = false;
 		let mut value_to_self_msat_diff: i64 = 0;
+		let mut rgb_to_self_diff: i64 = 0;
+		let mut asset_to_self_diff: i128 = 0;
 
 		{
 			// Take references explicitly so that we can hold multiple references to self.context.
@@ -8686,7 +9022,10 @@ where
 				if let &InboundHTLCState::LocalRemoved(ref reason) = &htlc.state {
 					log_trace!(logger, " ...removing inbound LocalRemoved {}", &htlc.payment_hash);
 					if let &InboundHTLCRemovalReason::Fulfill(_, _) = reason {
-						value_to_self_msat_diff += htlc.amount_msat as i64;
+						value_to_self_msat_diff +=
+							fulfilled_msat(htlc.amount_msat, htlc.asset_amount) as i64;
+						rgb_to_self_diff += htlc.rgb_amount.unwrap_or(0) as i64;
+						asset_to_self_diff += htlc.asset_amount.unwrap_or(0) as i128;
 					}
 					*expecting_peer_commitment_signed = true;
 					false
@@ -8715,7 +9054,10 @@ where
 							// final PaymentPathSuccessful events.
 							finalized_claimed_htlcs.push((htlc.source.clone(), attribution_data));
 							// They fulfilled, so we sent them money
-							value_to_self_msat_diff -= htlc.amount_msat as i64;
+							value_to_self_msat_diff -=
+								fulfilled_msat(htlc.amount_msat, htlc.asset_amount) as i64;
+							rgb_to_self_diff -= htlc.rgb_amount.unwrap_or(0) as i64;
+							asset_to_self_diff -= htlc.asset_amount.unwrap_or(0) as i128;
 						},
 					}
 					false
@@ -8829,6 +9171,20 @@ where
 		for funding in self.funding_and_pending_funding_iter_mut() {
 			funding.value_to_self_msat =
 				(funding.value_to_self_msat as i64 + value_to_self_msat_diff) as u64;
+		}
+		if rgb_to_self_diff != 0 {
+			if let Some(base) = self.context.rgb_base_amounts {
+				self.context.rgb_base_amounts =
+					Some(crate::ln::rgb::settle_rgb_base(base, rgb_to_self_diff));
+			}
+		}
+		if let (Some(local), Some(asset_open)) =
+			(self.context.asset_local_amount, &self.context.asset_open)
+		{
+			let settled = local as i128 + asset_to_self_diff;
+			debug_assert!((0..=asset_open.funding_asset_amount as i128).contains(&settled));
+			self.context.asset_local_amount =
+				Some(settled.clamp(0, asset_open.funding_asset_amount as i128) as u64);
 		}
 
 		if let Some((feerate, update_state)) = self.context.pending_update_fee {
@@ -9735,6 +10091,8 @@ where
 					skimmed_fee_msat: htlc.skimmed_fee_msat,
 					blinding_point: htlc.blinding_point,
 					hold_htlc: htlc.hold_htlc,
+					rgb_amount: htlc.rgb_amount,
+					asset_amount: htlc.asset_amount,
 				});
 			}
 		}
@@ -10702,7 +11060,15 @@ where
 			},
 		};
 
+		let rgb_anchor = closing_tx
+			.rgb_commitment()
+			.map(|commitment| chan_utils::build_rgb_opret_output(&commitment));
+		let asset_anchor =
+			closing_tx.asset_anchor().map(|anchor| chan_utils::build_asset_anchor_output(anchor));
 		for outp in closing_tx.trust().built_transaction().output.iter() {
+			if Some(outp) == rgb_anchor.as_ref() || Some(outp) == asset_anchor.as_ref() {
+				continue;
+			}
 			if !outp.script_pubkey.is_witness_program()
 				&& outp.value < Amount::from_sat(MAX_STD_OUTPUT_DUST_LIMIT_SATOSHIS)
 			{
@@ -10880,6 +11246,9 @@ where
 	{
 		if self.context.channel_state.is_local_shutdown_sent() {
 			return Err(LocalHTLCFailureReason::ChannelClosed)
+		}
+		if self.context.asset_open.is_some() && !self.context.asset_funding_verified {
+			return Err(LocalHTLCFailureReason::TemporaryChannelFailure);
 		}
 
 		let dust_exposure_limiting_feerate = self.context.get_dust_exposure_limiting_feerate(
@@ -11933,6 +12302,17 @@ where
 	where
 		L::Target: Logger,
 	{
+		if self.funding.get_channel_type().supports_asset_channel()
+			|| self.funding.get_channel_type().supports_rgb_channel()
+		{
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"Channel {} cannot be spliced, as asset and RGB channels do not splice",
+					self.context.channel_id(),
+				),
+			});
+		}
+
 		if self.holder_commitment_point.current_point().is_none() {
 			return Err(APIError::APIMisuseError {
 				err: format!(
@@ -12121,6 +12501,15 @@ where
 	pub fn validate_splice_init(
 		&self, msg: &msgs::SpliceInit, our_funding_contribution: SignedAmount,
 	) -> Result<FundingScope, ChannelError> {
+		if self.funding.get_channel_type().supports_asset_channel()
+			|| self.funding.get_channel_type().supports_rgb_channel()
+		{
+			return Err(ChannelError::WarnAndDisconnect(format!(
+				"Channel {} cannot be spliced, as asset and RGB channels do not splice",
+				self.context.channel_id(),
+			)));
+		}
+
 		if self.holder_commitment_point.current_point().is_none() {
 			return Err(ChannelError::WarnAndDisconnect(format!(
 				"Channel {} commitment point needs to be advanced once before spliced",
@@ -12699,6 +13088,22 @@ where
 			force_holding_cell = true;
 		}
 
+		let rgb_amount = match &source {
+			HTLCSource::OutboundRoute { path, .. } => {
+				path.hops.first().and_then(|hop| hop.rgb_amount)
+			},
+			HTLCSource::PreviousHopData(_) => None,
+		};
+		let asset_amount = match &source {
+			HTLCSource::OutboundRoute { path, .. } => {
+				path.hops.first().and_then(|hop| hop.asset_amount)
+			},
+			HTLCSource::PreviousHopData(_) => None,
+		};
+		self.context
+			.check_asset_htlc(&self.funding, true, amount_msat, asset_amount)
+			.map_err(|err| (LocalHTLCFailureReason::RequiredChannelFeature, err))?;
+
 		// Now update local state:
 		if force_holding_cell {
 			self.context.holding_cell_htlc_updates.push(HTLCUpdateAwaitingACK::AddHTLC {
@@ -12732,6 +13137,8 @@ where
 			skimmed_fee_msat,
 			send_timestamp,
 			hold_htlc: hold_htlc.then(|| ()),
+			rgb_amount,
+			asset_amount,
 		});
 		self.context.next_holder_htlc_id += 1;
 
@@ -12793,7 +13200,10 @@ where
 		}
 		self.context.resend_order = RAACommitmentOrder::RevokeAndACKFirst;
 
-		let update = if self.pending_funding().is_empty() {
+		let update = if self.pending_funding().is_empty()
+			&& !self.funding.get_channel_type().supports_rgb_channel()
+			&& !self.funding.get_channel_type().supports_asset_channel()
+		{
 			let (htlcs_ref, counterparty_commitment_tx) =
 				self.build_commitment_no_state_update(&self.funding, logger);
 			let htlc_outputs = htlcs_ref.into_iter()
@@ -12926,9 +13336,9 @@ where
 
 					let counterparty_keys = trusted_tx.keys();
 					debug_assert_eq!(htlc_signatures.len(), trusted_tx.nondust_htlcs().len());
-					for (ref htlc_sig, ref htlc) in htlc_signatures.iter().zip(trusted_tx.nondust_htlcs()) {
+					for (index, (ref htlc_sig, ref htlc)) in htlc_signatures.iter().zip(trusted_tx.nondust_htlcs()).enumerate() {
 						log_trace!(logger, "Signed remote HTLC tx {} with redeemscript {} with pubkey {} -> {} in channel {}",
-							encode::serialize_hex(&chan_utils::build_htlc_transaction(&trusted_tx.txid(), trusted_tx.negotiated_feerate_per_kw(), funding.get_holder_selected_contest_delay(), htlc, funding.get_channel_type(), &counterparty_keys.broadcaster_delayed_payment_key, &counterparty_keys.revocation_key)),
+							encode::serialize_hex(&chan_utils::build_htlc_transaction(&trusted_tx.txid(), trusted_tx.negotiated_feerate_per_kw(), funding.get_holder_selected_contest_delay(), htlc, funding.get_channel_type(), &counterparty_keys.broadcaster_delayed_payment_key, &counterparty_keys.revocation_key, counterparty_commitment_tx.rgb_htlc_anchor(index))),
 							encode::serialize_hex(&chan_utils::get_htlc_redeemscript(&htlc, funding.get_channel_type(), &counterparty_keys)),
 							log_bytes!(counterparty_keys.broadcaster_htlc_key.to_public_key().serialize()),
 							log_bytes!(htlc_sig.serialize_compact()[..]), &self.context.channel_id());
@@ -13648,6 +14058,8 @@ where
 					None => Builder::new().into_script(),
 				}),
 				channel_type: Some(self.funding.get_channel_type().clone()),
+				rgb_context_data: self.context.rgb_context_data.clone(),
+				asset_open: self.context.asset_open,
 			},
 			push_msat: self.funding.get_value_satoshis() * 1000 - self.funding.value_to_self_msat,
 			channel_reserve_satoshis: self.funding.holder_selected_channel_reserve_satoshis,
@@ -13807,7 +14219,71 @@ pub(super) fn channel_type_from_open_channel(
 			"SCID Alias/Privacy Channel Type cannot be set on a public channel".to_owned(),
 		));
 	}
+	if channel_type.supports_asset_channel() {
+		if !channel_type.requires_anchor_zero_fee_commitments() {
+			return Err(ChannelError::close(
+				"Asset channels require option_zero_fee_commitments".to_owned(),
+			));
+		}
+		if channel_type.supports_rgb_channel() {
+			return Err(ChannelError::close(
+				"Channel Type cannot be both an asset channel and an RGB channel".to_owned(),
+			));
+		}
+		match &common_fields.asset_open {
+			None => {
+				return Err(ChannelError::close(
+					"Asset channel open did not say which asset it carries".to_owned(),
+				));
+			},
+			Some(asset_open) if asset_open.protocol != msgs::ASSET_PROTOCOL_RUNES => {
+				return Err(ChannelError::close(format!(
+					"Asset channel protocol {} is not supported",
+					asset_open.protocol
+				)));
+			},
+			Some(asset_open) if asset_open.funding_asset_amount == 0 => {
+				return Err(ChannelError::close("Asset channel open carries no asset".to_owned()));
+			},
+			Some(_) => {},
+		}
+	} else if common_fields.asset_open.is_some() {
+		return Err(ChannelError::close(
+			"asset_open was sent for a channel type without asset_channel".to_owned(),
+		));
+	}
 	Ok(channel_type.clone())
+}
+
+fn fulfilled_msat(amount_msat: u64, asset_amount: Option<u64>) -> u64 {
+	if asset_amount.is_some() {
+		0
+	} else {
+		amount_msat
+	}
+}
+
+fn check_asset_channel_terms(
+	asset_open: &msgs::AssetChannelOpen, acceptor_balance_msat: u64, dust_limits_sat: &[u64],
+	reserves_sat: &[u64],
+) -> Result<(), String> {
+	let carrier_sat = asset_open.carrier_sat;
+	if let Some(dust_limit) = dust_limits_sat.iter().find(|&&limit| carrier_sat < limit) {
+		return Err(format!(
+			"Asset channel carrier ({carrier_sat} sat) is below a dust limit ({dust_limit} sat)"
+		));
+	}
+	if acceptor_balance_msat < carrier_sat * 1000 {
+		return Err(format!(
+			"Asset channel gives the acceptor {acceptor_balance_msat} msat, less than one carrier ({carrier_sat} sat)"
+		));
+	}
+	if let Some(reserve) = reserves_sat.iter().find(|&&reserve| reserve < carrier_sat) {
+		return Err(format!(
+			"Asset channel reserve ({reserve} sat) is below the carrier ({carrier_sat} sat)"
+		));
+	}
+	Ok(())
 }
 
 impl<SP: Deref> InboundV1Channel<SP>
@@ -13985,6 +14461,10 @@ where
 
 		let funding_txo = OutPoint { txid: msg.funding_txid, index: msg.funding_output_index };
 		self.funding.channel_transaction_parameters.funding_outpoint = Some(funding_txo);
+
+		if let Err(err) = self.context.require_rgb_anchor(&self.funding) {
+			return Err((self, err));
+		}
 
 		let (channel_monitor, counterparty_initial_commitment_tx) = match self.initial_commitment_signed(
 			ChannelId::v1_from_funding_outpoint(funding_txo), msg.signature,
@@ -14196,6 +14676,8 @@ where
 					None => Builder::new().into_script(),
 				}),
 				channel_type: Some(self.funding.get_channel_type().clone()),
+				rgb_context_data: self.context.rgb_context_data.clone(),
+				asset_open: self.context.asset_open,
 			},
 			funding_feerate_sat_per_1000_weight: self.context.feerate_per_kw,
 			second_per_commitment_point,
@@ -14427,6 +14909,17 @@ pub(super) fn get_initial_channel_type(
 		ret.set_anchors_zero_fee_htlc_tx_required();
 	}
 
+	if config.rgb_context_data.is_some() {
+		ret.set_rgb_channel_required();
+	}
+
+	if config.asset_open.is_some() {
+		ret.set_asset_channel_required();
+		ret.set_anchor_zero_fee_commitments_required();
+		ret.clear_static_remote_key();
+		ret.clear_anchors_zero_fee_htlc_tx();
+	}
+
 	ret
 }
 
@@ -14557,9 +15050,18 @@ where
 		}
 		let mut removed_htlc_attribution_data: Vec<&Option<AttributionData>> = Vec::new();
 		(self.context.pending_inbound_htlcs.len() as u64 - dropped_inbound_htlcs).write(writer)?;
+		let is_asset_channel = self.context.asset_open.is_some();
+		let asset_funding_verified =
+			is_asset_channel.then_some(self.context.asset_funding_verified);
+		let mut pending_inbound_asset_amounts: Vec<Option<u64>> = Vec::new();
+		let mut pending_inbound_rgb_amounts: Vec<Option<u64>> = Vec::new();
 		for htlc in self.context.pending_inbound_htlcs.iter() {
 			if let &InboundHTLCState::RemoteAnnounced(_) = &htlc.state {
 				continue; // Drop
+			}
+			pending_inbound_rgb_amounts.push(htlc.rgb_amount);
+			if is_asset_channel {
+				pending_inbound_asset_amounts.push(htlc.asset_amount);
 			}
 			htlc.htlc_id.write(writer)?;
 			htlc.amount_msat.write(writer)?;
@@ -14610,6 +15112,8 @@ where
 		let mut pending_outbound_skimmed_fees: Vec<Option<u64>> = Vec::new();
 		let mut pending_outbound_blinding_points: Vec<Option<PublicKey>> = Vec::new();
 		let mut pending_outbound_held_htlc_flags: Vec<Option<()>> = Vec::new();
+		let mut pending_outbound_rgb_amounts: Vec<Option<u64>> = Vec::new();
+		let mut pending_outbound_asset_amounts: Vec<Option<u64>> = Vec::new();
 
 		(self.context.pending_outbound_htlcs.len() as u64).write(writer)?;
 		for htlc in self.context.pending_outbound_htlcs.iter() {
@@ -14653,6 +15157,10 @@ where
 			pending_outbound_skimmed_fees.push(htlc.skimmed_fee_msat);
 			pending_outbound_blinding_points.push(htlc.blinding_point);
 			pending_outbound_held_htlc_flags.push(htlc.hold_htlc);
+			pending_outbound_rgb_amounts.push(htlc.rgb_amount);
+			if is_asset_channel {
+				pending_outbound_asset_amounts.push(htlc.asset_amount);
+			}
 		}
 
 		let holding_cell_htlc_update_count = self.context.holding_cell_htlc_updates.len();
@@ -14943,6 +15451,15 @@ where
 			(65, self.quiescent_action, option), // Added in 0.2
 			(67, pending_outbound_held_htlc_flags, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags, optional_vec), // Added in 0.2
+			(827167, self.context.rgb_context_data, option),
+			(827169, pending_inbound_rgb_amounts, optional_vec),
+			(827171, pending_outbound_rgb_amounts, optional_vec),
+			(827173, self.context.rgb_base_amounts, option),
+			(827175, self.context.asset_open, option),
+			(827177, pending_inbound_asset_amounts, optional_vec),
+			(827179, pending_outbound_asset_amounts, optional_vec),
+			(827181, self.context.asset_local_amount, option),
+			(827183, asset_funding_verified, option),
 		});
 
 		Ok(())
@@ -15041,6 +15558,8 @@ where
 					},
 					_ => return Err(DecodeError::InvalidValue),
 				},
+				rgb_amount: None,
+				asset_amount: None,
 			});
 		}
 
@@ -15092,6 +15611,8 @@ where
 				blinding_point: None,
 				send_timestamp: None,
 				hold_htlc: None,
+				rgb_amount: None,
+				asset_amount: None,
 			});
 		}
 
@@ -15302,6 +15823,15 @@ where
 		let mut historical_scids = Some(Vec::new());
 
 		let mut interactive_tx_signing_session: Option<InteractiveTxSigningSession> = None;
+		let mut rgb_context_data: Option<Vec<u8>> = None;
+		let mut pending_inbound_rgb_amounts: Option<Vec<Option<u64>>> = None;
+		let mut pending_outbound_rgb_amounts: Option<Vec<Option<u64>>> = None;
+		let mut pending_inbound_asset_amounts: Option<Vec<Option<u64>>> = None;
+		let mut pending_outbound_asset_amounts: Option<Vec<Option<u64>>> = None;
+		let mut asset_local_amount: Option<u64> = None;
+		let mut asset_funding_verified: Option<bool> = None;
+		let mut rgb_base_amounts: Option<(u64, u64)> = None;
+		let mut asset_open: Option<msgs::AssetChannelOpen> = None;
 
 		let mut minimum_depth_override: Option<u32> = None;
 
@@ -15357,6 +15887,15 @@ where
 			(65, quiescent_action, upgradable_option), // Added in 0.2
 			(67, pending_outbound_held_htlc_flags_opt, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags_opt, optional_vec), // Added in 0.2
+			(827167, rgb_context_data, option),
+			(827169, pending_inbound_rgb_amounts, optional_vec),
+			(827171, pending_outbound_rgb_amounts, optional_vec),
+			(827173, rgb_base_amounts, option),
+			(827175, asset_open, option),
+			(827177, pending_inbound_asset_amounts, optional_vec),
+			(827179, pending_outbound_asset_amounts, optional_vec),
+			(827181, asset_local_amount, option),
+			(827183, asset_funding_verified, option),
 		});
 
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -15401,6 +15940,55 @@ where
 		}
 
 		if chan_features != channel_parameters.channel_type_features {
+			return Err(DecodeError::InvalidValue);
+		}
+		if chan_features.supports_asset_channel() != asset_open.is_some()
+			|| asset_open.is_some() != asset_local_amount.is_some()
+			|| (asset_open.is_none() && asset_funding_verified.is_some())
+		{
+			return Err(DecodeError::InvalidValue);
+		}
+		let asset_amounts = |amounts: Option<Vec<Option<u64>>>, len: usize| match amounts {
+			Some(amounts)
+				if asset_open.is_some()
+					&& amounts.len() == len
+					&& amounts.iter().all(Option::is_some) =>
+			{
+				Ok(amounts)
+			},
+			None if asset_open.is_none() || len == 0 => Ok(Vec::new()),
+			_ => Err(DecodeError::InvalidValue),
+		};
+		let inbound_asset_amounts =
+			asset_amounts(pending_inbound_asset_amounts, pending_inbound_htlcs.len())?;
+		let outbound_asset_amounts =
+			asset_amounts(pending_outbound_asset_amounts, pending_outbound_htlcs.len())?;
+		for (htlc, amount) in pending_inbound_htlcs.iter_mut().zip(inbound_asset_amounts) {
+			htlc.asset_amount = amount;
+		}
+		for (htlc, amount) in pending_outbound_htlcs.iter_mut().zip(outbound_asset_amounts) {
+			htlc.asset_amount = amount;
+		}
+
+		let is_rgb = rgb_context_data.is_some() || chan_features.supports_rgb_channel();
+		if let Some(amounts) = pending_inbound_rgb_amounts {
+			if amounts.len() != pending_inbound_htlcs.len() {
+				return Err(DecodeError::InvalidValue);
+			}
+			for (htlc, amount) in pending_inbound_htlcs.iter_mut().zip(amounts) {
+				htlc.rgb_amount = amount;
+			}
+		} else if is_rgb && !pending_inbound_htlcs.is_empty() {
+			return Err(DecodeError::InvalidValue);
+		}
+		if let Some(amounts) = pending_outbound_rgb_amounts {
+			if amounts.len() != pending_outbound_htlcs.len() {
+				return Err(DecodeError::InvalidValue);
+			}
+			for (htlc, amount) in pending_outbound_htlcs.iter_mut().zip(amounts) {
+				htlc.rgb_amount = amount;
+			}
+		} else if is_rgb && !pending_outbound_htlcs.is_empty() {
 			return Err(DecodeError::InvalidValue);
 		}
 
@@ -15638,6 +16226,12 @@ where
 			},
 			context: ChannelContext {
 				user_id,
+
+				rgb_context_data,
+				rgb_base_amounts,
+				asset_open,
+				asset_local_amount,
+				asset_funding_verified: asset_funding_verified.unwrap_or(false),
 
 				config,
 
@@ -16043,6 +16637,8 @@ mod tests {
 			payment_hash: PaymentHash(Sha256::hash(&[42; 32]).to_byte_array()),
 			cltv_expiry: 300000000,
 			state: InboundHTLCState::Committed,
+			rgb_amount: None,
+			asset_amount: None,
 		});
 
 		node_a_chan.context.pending_outbound_htlcs.push(OutboundHTLCOutput {
@@ -16062,6 +16658,8 @@ mod tests {
 			blinding_point: None,
 			send_timestamp: None,
 			hold_htlc: None,
+			rgb_amount: None,
+			asset_amount: None,
 		});
 
 		// Make sure when Node A calculates their local commitment transaction, none of the HTLCs pass
@@ -16268,6 +16866,301 @@ mod tests {
 	}
 
 	#[test]
+	fn rgb_context_data_is_what_makes_a_channel_an_rgb_channel() {
+		let mut config = UserConfig::default();
+		config.rgb_context_data = Some(b"http://host:8500/rgb/consignments/{txid}".to_vec());
+		config.advertise_rgb_channel = true;
+		let theirs = channelmanager::provided_init_features(&config);
+		assert!(theirs.supports_rgb_channel(), "bit 827 is what tells a peer we do RGB");
+
+		let rgb = super::get_initial_channel_type(&config, &theirs);
+		assert!(rgb.requires_rgb_channel(), "bit 826 is required, not optional");
+
+		let mut btc_config = UserConfig::default();
+		btc_config.advertise_rgb_channel = true;
+		assert!(!super::get_initial_channel_type(&btc_config, &theirs).supports_rgb_channel());
+
+		let plain = channelmanager::provided_init_features(&UserConfig::default());
+		assert!(!plain.supports_rgb_channel());
+		assert!(super::get_initial_channel_type(&config, &plain).requires_rgb_channel());
+	}
+
+	#[test]
+	fn an_rgb_channel_refuses_to_downgrade() {
+		let keys_provider = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let fee_estimator = TestFeeEstimator::new(253);
+		let bounded_fee_estimator = LowerBoundedFeeEstimator::new(&fee_estimator);
+		let logger = TestLogger::new();
+		let secp_ctx = Secp256k1::new();
+		let node_id =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
+
+		let mut config = UserConfig::default();
+		config.rgb_context_data = Some(b"http://host:8500/rgb/consignments/{txid}".to_vec());
+		config.advertise_rgb_channel = true;
+		let theirs = channelmanager::provided_init_features(&config);
+
+		let mut channel = OutboundV1Channel::<&TestKeysInterface>::new(
+			&bounded_fee_estimator,
+			&&keys_provider,
+			&&keys_provider,
+			node_id,
+			&theirs,
+			10_000_000,
+			100_000,
+			42,
+			&config,
+			0,
+			42,
+			None,
+			&logger,
+		)
+		.expect("an RGB channel is otherwise an ordinary outbound channel");
+		assert!(channel.funding.get_channel_type().requires_rgb_channel());
+
+		assert!(
+			channel
+				.context
+				.maybe_downgrade_channel_features(
+					&mut channel.funding,
+					&bounded_fee_estimator,
+					&config,
+					&theirs,
+				)
+				.is_err(),
+			"an RGB channel has no next-best type to try"
+		);
+		assert!(channel.funding.get_channel_type().requires_rgb_channel());
+	}
+
+	fn asset_channel_config() -> UserConfig {
+		let mut config = UserConfig::default();
+		config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = true;
+		config.advertise_asset_channel = true;
+		config.asset_open =
+			Some(msgs::AssetChannelOpen::runes(840_000, 3, 10_000_000_000_000_000, 354));
+		config
+	}
+
+	#[test]
+	fn asset_open_makes_an_asset_channel_on_zero_fee_commitments() {
+		let config = asset_channel_config();
+		let theirs = channelmanager::provided_init_features(&config);
+		assert!(
+			theirs.supports_asset_channel(),
+			"bit 831 is what tells a peer we do asset channels"
+		);
+		assert!(theirs.supports_anchor_zero_fee_commitments());
+
+		let plain = channelmanager::provided_init_features(&UserConfig::default());
+		assert!(!plain.supports_asset_channel());
+		for their_features in [&theirs, &plain] {
+			let asset = super::get_initial_channel_type(&config, their_features);
+			assert!(asset.requires_asset_channel());
+			assert!(asset.requires_anchor_zero_fee_commitments());
+			assert!(!asset.supports_static_remote_key());
+			assert!(!asset.supports_anchors_zero_fee_htlc_tx());
+			assert!(!asset.supports_rgb_channel());
+		}
+
+		let mut btc_config = config.clone();
+		btc_config.asset_open = None;
+		assert!(!super::get_initial_channel_type(&btc_config, &theirs).supports_asset_channel());
+
+		let mut no_zfc = config.clone();
+		no_zfc.channel_handshake_config.negotiate_anchor_zero_fee_commitments = false;
+		assert!(!channelmanager::provided_init_features(&no_zfc).supports_asset_channel());
+	}
+
+	#[test]
+	fn an_asset_channel_open_is_refused_before_it_is_sent() {
+		let keys_provider = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let fee_estimator = TestFeeEstimator::new(253);
+		let bounded_fee_estimator = LowerBoundedFeeEstimator::new(&fee_estimator);
+		let logger = TestLogger::new();
+		let secp_ctx = Secp256k1::new();
+		let node_id =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
+		let open = |config: &UserConfig| {
+			OutboundV1Channel::<&TestKeysInterface>::new(
+				&bounded_fee_estimator,
+				&&keys_provider,
+				&&keys_provider,
+				node_id,
+				&channelmanager::provided_init_features(config),
+				10_000_000,
+				1_000_000,
+				42,
+				config,
+				0,
+				42,
+				None,
+				&logger,
+			)
+		};
+
+		let mut both = asset_channel_config();
+		both.rgb_context_data = Some(b"http://host:8500/rgb/consignments/{txid}".to_vec());
+		both.advertise_rgb_channel = true;
+		assert!(matches!(open(&both), Err(APIError::APIMisuseError { .. })));
+
+		let mut unadvertised = asset_channel_config();
+		unadvertised.advertise_asset_channel = false;
+		assert!(matches!(open(&unadvertised), Err(APIError::APIMisuseError { .. })));
+		let mut no_zfc = asset_channel_config();
+		no_zfc.channel_handshake_config.negotiate_anchor_zero_fee_commitments = false;
+		assert!(matches!(open(&no_zfc), Err(APIError::APIMisuseError { .. })));
+
+		assert!(open(&asset_channel_config()).is_ok());
+	}
+
+	#[test]
+	fn an_asset_channel_refuses_to_downgrade() {
+		let keys_provider = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let fee_estimator = TestFeeEstimator::new(253);
+		let bounded_fee_estimator = LowerBoundedFeeEstimator::new(&fee_estimator);
+		let logger = TestLogger::new();
+		let secp_ctx = Secp256k1::new();
+		let node_id =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
+
+		let config = asset_channel_config();
+		let theirs = channelmanager::provided_init_features(&config);
+		let mut channel = OutboundV1Channel::<&TestKeysInterface>::new(
+			&bounded_fee_estimator,
+			&&keys_provider,
+			&&keys_provider,
+			node_id,
+			&theirs,
+			10_000_000,
+			1_000_000,
+			42,
+			&config,
+			0,
+			42,
+			None,
+			&logger,
+		)
+		.expect("an asset channel is otherwise an ordinary zero-fee-commitment channel");
+		assert!(channel.funding.get_channel_type().requires_asset_channel());
+		assert!(channel.funding.get_channel_type().requires_anchor_zero_fee_commitments());
+
+		for user_config in [&config, &UserConfig::default()] {
+			assert!(
+				channel
+					.context
+					.maybe_downgrade_channel_features(
+						&mut channel.funding,
+						&bounded_fee_estimator,
+						user_config,
+						&theirs,
+					)
+					.is_err(),
+				"an asset channel has no next-best type to try"
+			);
+			assert!(channel.funding.get_channel_type().requires_asset_channel());
+			assert!(channel.funding.get_channel_type().requires_anchor_zero_fee_commitments());
+		}
+	}
+
+	#[test]
+	fn an_inbound_asset_channel_needs_zero_fee_commitments_its_asset_and_no_rgb() {
+		use crate::types::features::ChannelTypeFeatures;
+		let keys_provider = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let fee_estimator = TestFeeEstimator::new(253);
+		let bounded_fee_estimator = LowerBoundedFeeEstimator::new(&fee_estimator);
+		let logger = TestLogger::new();
+		let secp_ctx = Secp256k1::new();
+		let node_id =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
+
+		let mut config = asset_channel_config();
+		config.advertise_rgb_channel = true;
+		let ours = channelmanager::provided_channel_type_features(&config);
+		let mut outbound = OutboundV1Channel::<&TestKeysInterface>::new(
+			&bounded_fee_estimator,
+			&&keys_provider,
+			&&keys_provider,
+			node_id,
+			&channelmanager::provided_init_features(&config),
+			10_000_000,
+			1_000_000,
+			42,
+			&config,
+			0,
+			42,
+			None,
+			&logger,
+		)
+		.unwrap();
+		let open_channel = outbound
+			.get_open_channel(ChainHash::using_genesis_block(Network::Testnet), &&logger)
+			.unwrap();
+		assert_eq!(open_channel.common_fields.asset_open, config.asset_open);
+
+		let asset_type = super::channel_type_from_open_channel(&open_channel.common_fields, &ours)
+			.expect("a well-formed asset channel open is accepted");
+		assert!(asset_type.requires_asset_channel());
+		assert!(asset_type.requires_anchor_zero_fee_commitments());
+
+		let refused = |channel_type: ChannelTypeFeatures,
+		               asset_open: Option<msgs::AssetChannelOpen>,
+		               supported: &ChannelTypeFeatures| {
+			let mut fields = open_channel.common_fields.clone();
+			fields.channel_type = Some(channel_type);
+			fields.asset_open = asset_open;
+			super::channel_type_from_open_channel(&fields, supported).is_err()
+		};
+
+		let mut on_static_remote_key = ChannelTypeFeatures::only_static_remote_key();
+		on_static_remote_key.set_asset_channel_required();
+		assert!(refused(on_static_remote_key, config.asset_open, &ours));
+		let mut on_anchors = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		on_anchors.set_asset_channel_required();
+		assert!(refused(on_anchors, config.asset_open, &ours));
+
+		let mut with_rgb = asset_type.clone();
+		with_rgb.set_rgb_channel_required();
+		assert!(refused(with_rgb, config.asset_open, &ours));
+
+		assert!(refused(asset_type.clone(), None, &ours));
+		assert!(refused(
+			ChannelTypeFeatures::anchors_zero_fee_commitments(),
+			config.asset_open,
+			&ours
+		));
+		let mut unknown_protocol = config.asset_open.unwrap();
+		unknown_protocol.protocol = 2;
+		assert!(refused(asset_type.clone(), Some(unknown_protocol), &ours));
+		let mut empty = config.asset_open.unwrap();
+		empty.funding_asset_amount = 0;
+		assert!(refused(asset_type.clone(), Some(empty), &ours));
+
+		let mut zfc_only = UserConfig::default();
+		zfc_only.channel_handshake_config.negotiate_anchor_zero_fee_commitments = true;
+		let not_ours = channelmanager::provided_channel_type_features(&zfc_only);
+		assert!(refused(asset_type.clone(), config.asset_open, &not_ours));
+
+		let inbound = InboundV1Channel::<&TestKeysInterface>::new(
+			&bounded_fee_estimator,
+			&&keys_provider,
+			&&keys_provider,
+			node_id,
+			&ours,
+			&channelmanager::provided_init_features(&config),
+			&open_channel,
+			7,
+			&config,
+			0,
+			&&logger,
+			false,
+		)
+		.unwrap();
+		assert_eq!(inbound.context.asset_open, config.asset_open);
+		assert!(inbound.funding.get_channel_type().requires_asset_channel());
+	}
+
+	#[test]
 	#[rustfmt::skip]
 	fn test_configured_holder_selected_channel_reserve_satoshis() {
 
@@ -16421,18 +17314,15 @@ mod tests {
 		assert!(!node_a_chan.channel_update(&update).unwrap());
 	}
 
-	#[test]
-	fn blinding_point_skimmed_fee_malformed_ser() {
-		// Ensure that channel blinding points, skimmed fees, and malformed HTLCs are (de)serialized
-		// properly.
+	fn serialization_test_channel(
+		keys_provider: &TestKeysInterface, rgb: bool,
+	) -> FundedChannel<&TestKeysInterface> {
 		let logger = TestLogger::new();
 		let test_est = TestFeeEstimator::new(15000);
 		let feeest = LowerBoundedFeeEstimator::new(&test_est);
 		let secp_ctx = Secp256k1::new();
-		let seed = [42; 32];
 		let network = Network::Testnet;
 		let best_block = BestBlock::from_network(network);
-		let keys_provider = TestKeysInterface::new(&seed, network);
 
 		let node_b_node_id =
 			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
@@ -16440,8 +17330,8 @@ mod tests {
 		let features = channelmanager::provided_init_features(&config);
 		let mut outbound_chan = OutboundV1Channel::<&TestKeysInterface>::new(
 			&feeest,
-			&&keys_provider,
-			&&keys_provider,
+			&keys_provider,
+			&keys_provider,
 			node_b_node_id,
 			&features,
 			10000000,
@@ -16459,8 +17349,8 @@ mod tests {
 			.unwrap();
 		let mut inbound_chan = InboundV1Channel::<&TestKeysInterface>::new(
 			&feeest,
-			&&keys_provider,
-			&&keys_provider,
+			&keys_provider,
+			&keys_provider,
 			node_b_node_id,
 			&channelmanager::provided_channel_type_features(&config),
 			&features,
@@ -16497,12 +17387,27 @@ mod tests {
 		let mut chan = match inbound_chan.funding_created(
 			&funding_created,
 			best_block,
-			&&keys_provider,
+			&keys_provider,
 			&&logger,
 		) {
 			Ok((chan, _, _)) => chan,
 			Err((_, e)) => panic!("{}", e),
 		};
+		if rgb {
+			chan.context.rgb_context_data = Some(b"http://localhost/rgb/{txid}".to_vec());
+			chan.funding
+				.channel_transaction_parameters
+				.channel_type_features
+				.set_rgb_channel_required();
+		}
+		chan
+	}
+
+	#[test]
+	fn blinding_point_skimmed_fee_malformed_ser() {
+		let keys_provider = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let config = UserConfig::default();
+		let mut chan = serialization_test_channel(&keys_provider, false);
 
 		let dummy_htlc_source = HTLCSource::OutboundRoute {
 			path: Path {
@@ -16514,6 +17419,8 @@ mod tests {
 					fee_msat: 0,
 					cltv_expiry_delta: 0,
 					maybe_announced_channel: false,
+					rgb_amount: None,
+					asset_amount: None,
 				}],
 				blinded_tail: None,
 			},
@@ -16533,6 +17440,8 @@ mod tests {
 			blinding_point: None,
 			send_timestamp: None,
 			hold_htlc: None,
+			rgb_amount: None,
+			asset_amount: None,
 		};
 		let mut pending_outbound_htlcs = vec![dummy_outbound_output.clone(); 10];
 		for (idx, htlc) in pending_outbound_htlcs.iter_mut().enumerate() {
@@ -16633,6 +17542,427 @@ mod tests {
 		assert_eq!(decoded_chan.context.holding_cell_htlc_updates, holding_cell_htlc_updates);
 	}
 
+	fn rgb_serialization_htlcs(chan: &mut FundedChannel<&TestKeysInterface>) {
+		chan.context.next_counterparty_htlc_id = 3;
+		chan.context.next_holder_htlc_id = 2;
+		for (idx, amount) in [Some(5_000), None].iter().enumerate() {
+			chan.context.pending_inbound_htlcs.push(InboundHTLCOutput {
+				htlc_id: idx as u64 + 1,
+				amount_msat: 10_000_000,
+				cltv_expiry: 144,
+				payment_hash: PaymentHash([idx as u8 + 1; 32]),
+				state: InboundHTLCState::Committed,
+				rgb_amount: *amount,
+				asset_amount: None,
+			});
+			chan.context.pending_outbound_htlcs.push(OutboundHTLCOutput {
+				htlc_id: idx as u64,
+				amount_msat: 10_000_000,
+				cltv_expiry: 144,
+				payment_hash: PaymentHash([idx as u8 + 3; 32]),
+				state: OutboundHTLCState::Committed,
+				source: HTLCSource::OutboundRoute {
+					path: Path {
+						hops: vec![RouteHop {
+							pubkey: test_utils::pubkey(2),
+							channel_features: ChannelFeatures::empty(),
+							node_features: NodeFeatures::empty(),
+							short_channel_id: 42,
+							fee_msat: 10_000_000,
+							cltv_expiry_delta: 144,
+							maybe_announced_channel: false,
+							rgb_amount: *amount,
+							asset_amount: None,
+						}],
+						blinded_tail: None,
+					},
+					session_priv: test_utils::privkey(42),
+					first_hop_htlc_msat: 10_000_000,
+					payment_id: PaymentId([idx as u8 + 3; 32]),
+					bolt12_invoice: None,
+				},
+				skimmed_fee_msat: None,
+				blinding_point: None,
+				send_timestamp: None,
+				hold_htlc: None,
+				rgb_amount: *amount,
+				asset_amount: None,
+			});
+		}
+		chan.context.pending_inbound_htlcs.insert(
+			0,
+			InboundHTLCOutput {
+				htlc_id: 0,
+				amount_msat: 10_000_000,
+				cltv_expiry: 144,
+				payment_hash: PaymentHash([11; 32]),
+				state: InboundHTLCState::RemoteAnnounced(super::InboundHTLCResolution::Resolved {
+					pending_htlc_status: channelmanager::PendingHTLCStatus::Fail(
+						channelmanager::HTLCFailureMsg::Malformed(msgs::UpdateFailMalformedHTLC {
+							channel_id: chan.context.channel_id,
+							htlc_id: 0,
+							sha256_of_onion: [0; 32],
+							failure_code: 0x8000,
+						}),
+					),
+				}),
+				rgb_amount: Some(99_999),
+				asset_amount: None,
+			},
+		);
+	}
+
+	fn read_rgb_serialization_channel<'a>(
+		bytes: &[u8], keys: &'a TestKeysInterface,
+	) -> Result<FundedChannel<&'a TestKeysInterface>, msgs::DecodeError> {
+		let mut config = UserConfig::default();
+		config.advertise_rgb_channel = true;
+		let features = channelmanager::provided_channel_type_features(&config);
+		FundedChannel::read(&mut &bytes[..], (&keys, &keys, &features))
+	}
+
+	fn rewrite_rgb_channel_tlv(bytes: &[u8], target: u64, replacement: Option<&[u8]>) -> Vec<u8> {
+		use crate::util::ser::{BigSize, Readable};
+		let mut candidates = Vec::new();
+		for offset in 0..bytes.len() {
+			let mut suffix = &bytes[offset..];
+			let len = match BigSize::read(&mut suffix) {
+				Ok(len) => len.0,
+				Err(_) => continue,
+			};
+			if len != suffix.len() as u64 {
+				continue;
+			}
+			let mut fields = Vec::new();
+			let mut valid = true;
+			while !suffix.is_empty() {
+				let field = (|| -> Result<_, msgs::DecodeError> {
+					let typ = BigSize::read(&mut suffix)?.0;
+					let len = BigSize::read(&mut suffix)?.0;
+					if len > suffix.len() as u64 {
+						return Err(msgs::DecodeError::InvalidValue);
+					}
+					let value = &suffix[..len as usize];
+					suffix = &suffix[len as usize..];
+					Ok((typ, value))
+				})();
+				match field {
+					Ok((typ, value)) if fields.last().map_or(true, |(last, _)| *last < typ) => {
+						fields.push((typ, value));
+					},
+					_ => {
+						valid = false;
+						break;
+					},
+				}
+			}
+			if valid && fields.iter().any(|(typ, _)| *typ == target) {
+				candidates.push((offset, fields));
+			}
+		}
+		assert_eq!(candidates.len(), 1, "the outer channel TLV stream must be unambiguous");
+		let (offset, fields) = candidates.pop().unwrap();
+		let mut stream = Vec::new();
+		for (typ, value) in fields {
+			if let Some(value) = if typ == target { replacement } else { Some(value) } {
+				BigSize(typ).write(&mut stream).unwrap();
+				BigSize(value.len() as u64).write(&mut stream).unwrap();
+				stream.extend_from_slice(value);
+			}
+		}
+		let mut encoded = bytes[..offset].to_vec();
+		BigSize(stream.len() as u64).write(&mut encoded).unwrap();
+		encoded.extend_from_slice(&stream);
+		encoded
+	}
+
+	fn make_asset_channel(chan: &mut FundedChannel<&TestKeysInterface>, total: u64, local: u64) {
+		chan.context.asset_open = Some(msgs::AssetChannelOpen::runes(840_000, 3, total, 354));
+		chan.context.asset_local_amount = Some(local);
+		chan.funding
+			.channel_transaction_parameters
+			.channel_type_features
+			.set_asset_channel_required();
+	}
+
+	fn read_asset_serialization_channel<'a>(
+		bytes: &[u8], keys: &'a TestKeysInterface,
+	) -> Result<FundedChannel<&'a TestKeysInterface>, msgs::DecodeError> {
+		let mut config = UserConfig::default();
+		config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = true;
+		config.advertise_asset_channel = true;
+		let features = channelmanager::provided_channel_type_features(&config);
+		FundedChannel::read(&mut &bytes[..], (&keys, &keys, &features))
+	}
+
+	fn asset_outbound_htlc(
+		htlc_id: u64, asset_amount: u64, state: OutboundHTLCState,
+	) -> OutboundHTLCOutput {
+		OutboundHTLCOutput {
+			htlc_id,
+			amount_msat: 354_000,
+			cltv_expiry: 144,
+			payment_hash: PaymentHash([htlc_id as u8 + 3; 32]),
+			state,
+			source: HTLCSource::OutboundRoute {
+				path: Path {
+					hops: vec![RouteHop {
+						pubkey: test_utils::pubkey(2),
+						channel_features: ChannelFeatures::empty(),
+						node_features: NodeFeatures::empty(),
+						short_channel_id: 42,
+						fee_msat: 354_000,
+						cltv_expiry_delta: 144,
+						maybe_announced_channel: false,
+						rgb_amount: None,
+						asset_amount: Some(asset_amount),
+					}],
+					blinded_tail: None,
+				},
+				session_priv: test_utils::privkey(42),
+				first_hop_htlc_msat: 354_000,
+				payment_id: PaymentId([htlc_id as u8 + 3; 32]),
+				bolt12_invoice: None,
+			},
+			skimmed_fee_msat: None,
+			blinding_point: None,
+			send_timestamp: None,
+			hold_htlc: None,
+			rgb_amount: None,
+			asset_amount: Some(asset_amount),
+		}
+	}
+
+	#[test]
+	fn an_asset_channel_open_needs_a_carrier_above_dust_a_pushed_carrier_and_reserves() {
+		let open = msgs::AssetChannelOpen::runes(840_000, 3, 1_000, 354);
+		assert!(
+			super::check_asset_channel_terms(&open, 354_000, &[354, 354], &[1_000, 1_000]).is_ok()
+		);
+		assert!(super::check_asset_channel_terms(&open, 354_000, &[354, 546], &[1_000]).is_err());
+		assert!(super::check_asset_channel_terms(&open, 353_999, &[354], &[1_000]).is_err());
+		assert!(super::check_asset_channel_terms(&open, 354_000, &[354], &[1_000, 353]).is_err());
+
+		let keys_provider = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let fee_estimator = TestFeeEstimator::new(253);
+		let bounded_fee_estimator = LowerBoundedFeeEstimator::new(&fee_estimator);
+		let logger = TestLogger::new();
+		let node_id = PublicKey::from_secret_key(
+			&Secp256k1::new(),
+			&SecretKey::from_slice(&[42; 32]).unwrap(),
+		);
+		let config = asset_channel_config();
+		let open = |push_msat| {
+			OutboundV1Channel::<&TestKeysInterface>::new(
+				&bounded_fee_estimator,
+				&&keys_provider,
+				&&keys_provider,
+				node_id,
+				&channelmanager::provided_init_features(&config),
+				10_000_000,
+				push_msat,
+				42,
+				&config,
+				0,
+				42,
+				None,
+				&logger,
+			)
+		};
+		assert!(open(353_999).is_err());
+		assert!(open(354_000).is_ok());
+	}
+
+	#[test]
+	fn an_asset_htlc_moves_the_asset_and_returns_its_carrier() {
+		use super::OutboundHTLCOutcome;
+		let keys = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let mut chan = serialization_test_channel(&keys, false);
+		make_asset_channel(&mut chan, 1_000, 1_000);
+		let value_to_self_msat = chan.funding.value_to_self_msat;
+
+		let check = |chan: &FundedChannel<_>, outbound, amount_msat, asset_amount| {
+			chan.context.check_asset_htlc(&chan.funding, outbound, amount_msat, asset_amount)
+		};
+		assert!(check(&chan, true, 354_000, None).is_err());
+		assert!(check(&chan, true, 354_000, Some(0)).is_err());
+		assert!(check(&chan, true, 354_001, Some(400)).is_err());
+		assert!(check(&chan, true, 354_000, Some(1_001)).is_err());
+		assert!(check(&chan, true, 354_000, Some(1_000)).is_ok());
+		assert!(check(&chan, false, 354_000, Some(1)).is_err());
+
+		chan.context.pending_outbound_htlcs.push(asset_outbound_htlc(
+			0,
+			400,
+			OutboundHTLCState::Committed,
+		));
+		assert_eq!(chan.context.asset_balances(true, false, None), Some(Ok((600, 0))));
+		assert_eq!(chan.context.asset_balances(false, true, None), Some(Ok((0, 600))));
+		assert!(check(&chan, true, 354_000, Some(601)).is_err());
+		assert!(check(&chan, true, 354_000, Some(600)).is_ok());
+
+		chan.context.pending_outbound_htlcs[0].state =
+			OutboundHTLCState::AwaitingRemovedRemoteRevoke(OutboundHTLCOutcome::Success(
+				PaymentPreimage([1; 32]),
+				None,
+			));
+		assert_eq!(chan.context.asset_balances(true, false, None), Some(Ok((600, 400))));
+		assert_eq!(chan.context.asset_balances(false, true, None), Some(Ok((400, 600))));
+		for local in [true, false] {
+			assert_eq!(
+				chan.context.get_next_commitment_value_to_self_msat(local, &chan.funding),
+				value_to_self_msat
+			);
+		}
+
+		chan.context.pending_outbound_htlcs[0].state =
+			OutboundHTLCState::AwaitingRemovedRemoteRevoke(OutboundHTLCOutcome::Failure(
+				crate::ln::onion_utils::HTLCFailReason::from_failure_code(
+					LocalHTLCFailureReason::TemporaryNodeFailure,
+				),
+			));
+		assert_eq!(chan.context.asset_balances(true, false, None), Some(Ok((1_000, 0))));
+
+		assert_eq!(super::fulfilled_msat(354_000, None), 354_000);
+		assert_eq!(super::fulfilled_msat(354_000, Some(400)), 0);
+	}
+
+	#[test]
+	fn an_asset_htlc_is_refused_on_any_other_channel() {
+		let keys = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let chan = serialization_test_channel(&keys, false);
+		assert!(chan.context.check_asset_htlc(&chan.funding, true, 354_000, Some(1)).is_err());
+		assert!(chan.context.check_asset_htlc(&chan.funding, true, 354_000, None).is_ok());
+		assert_eq!(chan.context.asset_balances(true, false, None), None);
+		assert!(chan.context.asset_channel_details(&chan.funding).is_none());
+	}
+
+	#[test]
+	fn asset_channel_state_roundtrips_and_refuses_a_lost_amount() {
+		let keys = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let mut chan = serialization_test_channel(&keys, false);
+		make_asset_channel(&mut chan, 1_000, 600);
+		chan.context.next_counterparty_htlc_id = 1;
+		chan.context.next_holder_htlc_id = 1;
+		chan.context.pending_inbound_htlcs.push(InboundHTLCOutput {
+			htlc_id: 0,
+			amount_msat: 354_000,
+			cltv_expiry: 144,
+			payment_hash: PaymentHash([1; 32]),
+			state: InboundHTLCState::Committed,
+			rgb_amount: None,
+			asset_amount: Some(150),
+		});
+		chan.context.pending_outbound_htlcs.push(asset_outbound_htlc(
+			0,
+			250,
+			OutboundHTLCState::Committed,
+		));
+		assert_eq!(chan.context.asset_balances(true, false, None), Some(Ok((350, 250))));
+
+		let encoded = chan.encode();
+		let decoded = read_asset_serialization_channel(&encoded, &keys).unwrap();
+		assert_eq!(decoded.context.asset_open, chan.context.asset_open);
+		assert_eq!(decoded.context.asset_local_amount, Some(600));
+		let inbound: Vec<_> =
+			decoded.context.pending_inbound_htlcs.iter().map(|htlc| htlc.asset_amount).collect();
+		assert_eq!(inbound, vec![Some(150)]);
+		assert_eq!(decoded.context.pending_outbound_htlcs, chan.context.pending_outbound_htlcs);
+		assert_eq!(decoded.context.asset_balances(true, false, None), Some(Ok((350, 250))));
+		let details = decoded.context.asset_channel_details(&decoded.funding).unwrap();
+		assert_eq!(details.local_asset_amount, 600);
+		assert_eq!(details.pending_htlcs.len(), 2);
+
+		for lost in [827177, 827179, 827181] {
+			let damaged = rewrite_rgb_channel_tlv(&encoded, lost, None);
+			assert!(read_asset_serialization_channel(&damaged, &keys).is_err());
+		}
+
+		chan.context.asset_funding_verified = true;
+		let encoded = chan.encode();
+		let decoded = read_asset_serialization_channel(&encoded, &keys).unwrap();
+		assert!(decoded.context.asset_funding_verified);
+		let damaged = rewrite_rgb_channel_tlv(&encoded, 827183, None);
+		let decoded = read_asset_serialization_channel(&damaged, &keys).unwrap();
+		assert!(!decoded.context.asset_funding_verified);
+	}
+
+	#[test]
+	fn rgb_pending_htlc_amounts_roundtrip() {
+		let keys = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let mut chan = serialization_test_channel(&keys, true);
+		rgb_serialization_htlcs(&mut chan);
+		assert!(chan.funding.get_channel_type().supports_rgb_channel());
+		let decoded = read_rgb_serialization_channel(&chan.encode(), &keys).unwrap();
+		let inbound: Vec<_> = decoded.context.pending_inbound_htlcs.iter()
+			.map(|htlc| (htlc.htlc_id, htlc.rgb_amount))
+			.collect();
+		assert_eq!(inbound, vec![(1, Some(5_000)), (2, None)]);
+		assert_eq!(decoded.context.pending_outbound_htlcs, chan.context.pending_outbound_htlcs);
+		let reloaded = read_rgb_serialization_channel(&decoded.encode(), &keys).unwrap();
+		let inbound: Vec<_> = reloaded.context.pending_inbound_htlcs.iter()
+			.map(|htlc| (htlc.htlc_id, htlc.rgb_amount))
+			.collect();
+		assert_eq!(inbound, vec![(1, Some(5_000)), (2, None)]);
+		assert_eq!(reloaded.context.pending_outbound_htlcs, chan.context.pending_outbound_htlcs);
+	}
+
+	#[test]
+	fn rgb_pending_htlc_amounts_reject_wrong_lengths() {
+		use crate::util::ser::WithoutLength;
+		let keys = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		let mut chan = serialization_test_channel(&keys, true);
+		rgb_serialization_htlcs(&mut chan);
+		let encoded = chan.encode();
+		for typ in [827169, 827171] {
+			for amounts in [vec![], vec![Some(5_000u64)], vec![Some(5_000), None, Some(1)]] {
+				let value = WithoutLength(&amounts).encode();
+				let bad = rewrite_rgb_channel_tlv(&encoded, typ, Some(&value));
+				assert!(matches!(
+					read_rgb_serialization_channel(&bad, &keys),
+					Err(msgs::DecodeError::InvalidValue)
+				));
+			}
+		}
+	}
+
+	#[test]
+	fn rgb_pending_htlc_amounts_legacy_boundary() {
+		let keys = TestKeysInterface::new(&[42; 32], Network::Testnet);
+		for rgb in [false, true] {
+			let mut chan = serialization_test_channel(&keys, rgb);
+			assert!(read_rgb_serialization_channel(&chan.encode(), &keys).is_ok());
+			rgb_serialization_htlcs(&mut chan);
+			if !rgb {
+				for htlc in &mut chan.context.pending_inbound_htlcs {
+					htlc.rgb_amount = None;
+				}
+				for htlc in &mut chan.context.pending_outbound_htlcs {
+					htlc.rgb_amount = None;
+				}
+			}
+			let encoded = chan.encode();
+			for missing in [vec![827169], vec![827171], vec![827169, 827171]] {
+				let mut legacy = encoded.clone();
+				for typ in missing {
+					legacy = rewrite_rgb_channel_tlv(&legacy, typ, None);
+				}
+				let result = read_rgb_serialization_channel(&legacy, &keys);
+				if rgb {
+					assert!(matches!(result, Err(msgs::DecodeError::InvalidValue)));
+				} else {
+					let decoded = result.unwrap();
+					assert_eq!(decoded.context.pending_inbound_htlcs.len(), 2);
+					assert_eq!(decoded.context.pending_outbound_htlcs.len(), 2);
+					assert!(decoded.context.pending_inbound_htlcs.iter()
+						.all(|h| h.rgb_amount.is_none()));
+					assert!(decoded.context.pending_outbound_htlcs.iter()
+						.all(|h| h.rgb_amount.is_none()));
+				}
+			}
+		}
+	}
+
 	#[cfg(ldk_test_vectors)]
 	#[test]
 	#[rustfmt::skip]
@@ -16641,7 +17971,6 @@ mod tests {
 
 		use bitcoin::sighash;
 		use bitcoin::consensus::encode::serialize;
-		use bitcoin::sighash::EcdsaSighashType;
 		use bitcoin::hex::FromHex;
 		use bitcoin::hash_types::Txid;
 		use bitcoin::hex::DisplayHex;
@@ -16786,7 +18115,7 @@ mod tests {
 						chan.funding.get_counterparty_selected_contest_delay().unwrap(),
 						&htlc, $channel_type_features, &keys.broadcaster_delayed_payment_key, &keys.revocation_key);
 					let htlc_redeemscript = chan_utils::get_htlc_redeemscript(&htlc, $channel_type_features, &keys);
-					let htlc_sighashtype = if $channel_type_features.supports_anchors_zero_fee_htlc_tx() { EcdsaSighashType::SinglePlusAnyoneCanPay } else { EcdsaSighashType::All };
+					let htlc_sighashtype = chan_utils::htlc_tx_sighash_type($channel_type_features);
 					let htlc_sighash = Message::from_digest(sighash::SighashCache::new(&htlc_tx).p2wsh_signature_hash(0, &htlc_redeemscript, htlc.to_bitcoin_amount(), htlc_sighashtype).unwrap().as_raw_hash().to_byte_array());
 					assert!(secp_ctx.verify_ecdsa(&htlc_sighash, &remote_signature, &keys.countersignatory_htlc_key.to_public_key()).is_ok(), "verify counterparty htlc sig");
 

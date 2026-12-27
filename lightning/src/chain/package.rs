@@ -99,6 +99,8 @@ pub(crate) fn verify_channel_type_features(channel_type_features: &Option<Channe
 		supported_feature_set.set_scid_privacy_required();
 		supported_feature_set.set_zero_conf_required();
 		supported_feature_set.set_anchor_zero_fee_commitments_required();
+		supported_feature_set.set_rgb_channel_required();
+		supported_feature_set.set_asset_channel_required();
 
 		// allow the passing of an additional necessary permitted flag
 		if let Some(additional_permitted_features) = additional_permitted_features {
@@ -512,9 +514,10 @@ impl HolderHTLCOutput {
 				return None;
 			}
 
-			let (htlc, counterparty_sig) =
+			let (index, (htlc, counterparty_sig)) =
 				trusted_tx.nondust_htlcs().iter().zip(holder_commitment.counterparty_htlc_sigs.iter())
-					.find(|(htlc, _)| htlc.transaction_output_index.unwrap() == outp.vout)
+					.enumerate()
+					.find(|(_, (htlc, _))| htlc.transaction_output_index.unwrap() == outp.vout)
 					.unwrap();
 
 			Some(HTLCDescriptor {
@@ -528,6 +531,7 @@ impl HolderHTLCOutput {
 				per_commitment_point: trusted_tx.per_commitment_point(),
 				feerate_per_kw: trusted_tx.negotiated_feerate_per_kw(),
 				htlc: htlc.clone(),
+				rgb_htlc_anchor: trusted_tx.rgb_htlc_anchor(index).copied(),
 				preimage: self.preimage.clone(),
 				counterparty_sig: *counterparty_sig,
 			})
@@ -536,6 +540,11 @@ impl HolderHTLCOutput {
 		// Check if the HTLC spends from the current holder commitment or the previous one otherwise.
 		get_htlc_descriptor(onchain_tx_handler.current_holder_commitment_tx())
 			.or_else(|| onchain_tx_handler.prev_holder_commitment_tx().and_then(|c| get_htlc_descriptor(c)))
+	}
+
+	fn htlc_tx_is_malleable(&self) -> bool {
+		chan_utils::htlc_tx_sighash_type(&self.channel_type_features)
+			== EcdsaSighashType::SinglePlusAnyoneCanPay
 	}
 
 	#[rustfmt::skip]
@@ -554,7 +563,7 @@ impl HolderHTLCOutput {
 			&htlc_descriptor.commitment_txid, htlc_descriptor.feerate_per_kw,
 			directed_parameters.contest_delay(), &htlc_descriptor.htlc,
 			&channel_parameters.channel_type_features, &keys.broadcaster_delayed_payment_key,
-			&keys.revocation_key
+			&keys.revocation_key, htlc_descriptor.rgb_htlc_anchor.as_ref()
 		);
 
 		if let Ok(htlc_sig) = onchain_tx_handler.signer.sign_holder_htlc_transaction(
@@ -994,8 +1003,7 @@ impl PackageSolvingData {
 	fn get_maybe_finalized_tx<Signer: EcdsaChannelSigner>(&self, outpoint: &BitcoinOutPoint, onchain_handler: &mut OnchainTxHandler<Signer>) -> Option<MaybeSignedTransaction> {
 		match self {
 			PackageSolvingData::HolderHTLCOutput(ref outp) => {
-				debug_assert!(!outp.channel_type_features.supports_anchors_zero_fee_htlc_tx());
-				debug_assert!(!outp.channel_type_features.supports_anchor_zero_fee_commitments());
+				debug_assert!(!outp.htlc_tx_is_malleable());
 				outp.get_maybe_signed_htlc_tx(onchain_handler, outpoint)
 			}
 			PackageSolvingData::HolderFundingOutput(ref outp) => {
@@ -1027,8 +1035,40 @@ impl PackageSolvingData {
 		}
 	}
 
+	fn is_asset_claim(&self) -> bool {
+		let channel_type = match self {
+			PackageSolvingData::RevokedOutput(outp) => {
+				outp.channel_parameters.as_ref().map(|params| &params.channel_type_features)
+			},
+			PackageSolvingData::RevokedHTLCOutput(outp) => {
+				outp.channel_parameters.as_ref().map(|params| &params.channel_type_features)
+			},
+			PackageSolvingData::CounterpartyOfferedHTLCOutput(outp) => {
+				Some(&outp.channel_type_features)
+			},
+			PackageSolvingData::CounterpartyReceivedHTLCOutput(outp) => {
+				Some(&outp.channel_type_features)
+			},
+			PackageSolvingData::HolderHTLCOutput(_)
+			| PackageSolvingData::HolderFundingOutput(_) => None,
+		};
+		channel_type.map_or(false, |features| features.supports_asset_channel())
+	}
+
+	fn on_asset_channel(&self) -> bool {
+		match self {
+			PackageSolvingData::HolderHTLCOutput(outp) => {
+				outp.channel_type_features.supports_asset_channel()
+			},
+			outp => outp.is_asset_claim(),
+		}
+	}
+
 	#[rustfmt::skip]
 	fn map_output_type_flags(&self) -> PackageMalleability {
+		if self.is_asset_claim() {
+			return PackageMalleability::Untractable;
+		}
 		// We classify claims into not-mergeable (i.e. transactions that have to be broadcasted
 		// as-is) or merge-able (i.e. transactions we can merge with others and claim in batches),
 		// which we then sub-categorize into pinnable (where our counterparty could potentially
@@ -1049,10 +1089,7 @@ impl PackageSolvingData {
 			PackageSolvingData::CounterpartyReceivedHTLCOutput(..) =>
 				PackageMalleability::Malleable(AggregationCluster::Pinnable),
 			PackageSolvingData::HolderHTLCOutput(ref outp) => {
-				let free_htlcs = outp.channel_type_features.supports_anchors_zero_fee_htlc_tx();
-				let free_commits = outp.channel_type_features.supports_anchor_zero_fee_commitments();
-
-				if free_htlcs || free_commits {
+				if outp.htlc_tx_is_malleable() {
 					if outp.preimage.is_some() {
 						PackageMalleability::Malleable(AggregationCluster::Unpinnable)
 					} else {
@@ -1297,6 +1334,16 @@ impl PackageTemplate {
 				});
 				return split_package;
 			},
+			_ if self.inputs.iter().any(|(outp, input)| outp == split_outp && input.on_asset_channel()) => {
+				debug_assert_eq!(self.inputs.len(), 1);
+				return Some(PackageTemplate {
+					inputs: core::mem::take(&mut self.inputs),
+					malleability: self.malleability,
+					counterparty_spendable_height: self.counterparty_spendable_height,
+					feerate_previous: self.feerate_previous,
+					height_timer: self.height_timer,
+				});
+			},
 			_ => {
 				// Note, we may try to split on remote transaction for
 				// which we don't have a competing one (HTLC-Success before
@@ -1378,6 +1425,10 @@ impl PackageTemplate {
 		for (previous_output, input) in &self.inputs {
 			match input {
 				PackageSolvingData::HolderHTLCOutput(ref outp) => {
+					if !outp.htlc_tx_is_malleable() {
+						debug_assert!(false, "only a malleable HTLC claim is funded externally");
+						return None;
+					}
 					let free_htlcs = outp.channel_type_features.supports_anchors_zero_fee_htlc_tx();
 					let free_commitments =
 						outp.channel_type_features.supports_anchor_zero_fee_commitments();
@@ -1581,11 +1632,33 @@ impl PackageTemplate {
 					|| outp.channel_type_features.supports_anchor_zero_fee_commitments()
 			},
 			PackageSolvingData::HolderHTLCOutput(ref outp) => {
-				outp.channel_type_features.supports_anchors_zero_fee_htlc_tx()
-					|| outp.channel_type_features.supports_anchor_zero_fee_commitments()
+				outp.htlc_tx_is_malleable() || outp.channel_type_features.supports_asset_channel()
 			},
-			_ => false,
+			ref outp => outp.is_asset_claim(),
 		}).is_some()
+	}
+
+	pub(crate) fn is_asset_claim(&self) -> bool {
+		self.inputs.first().map_or(false, |(_, input)| input.is_asset_claim())
+	}
+
+	#[rustfmt::skip]
+	pub(crate) fn finalize_asset_claim<Signer: EcdsaChannelSigner>(
+		&self, onchain_handler: &mut OnchainTxHandler<Signer>, destination_script: ScriptBuf,
+	) -> Option<MaybeSignedTransaction> {
+		debug_assert!(self.is_asset_claim() && self.inputs.len() == 1);
+		let (outpoint, input) = self.inputs.first()?;
+		let mut claim_tx = Transaction {
+			version: Version::non_standard(3),
+			lock_time: LockTime::from_consensus(self.package_locktime(0)),
+			input: vec![input.as_tx_input(*outpoint)],
+			output: vec![
+				TxOut { script_pubkey: destination_script, value: Amount::from_sat(input.amount()) },
+				TxOut { script_pubkey: chan_utils::shared_anchor_script_pubkey(), value: Amount::ZERO },
+			],
+		};
+		input.finalize_input(&mut claim_tx, 0, onchain_handler);
+		Some(MaybeSignedTransaction(claim_tx))
 	}
 
 	pub(crate) fn build_package(
@@ -1776,7 +1849,8 @@ mod tests {
 	use crate::chain::package::{
 		feerate_bump, weight_offered_htlc, weight_received_htlc, CounterpartyOfferedHTLCOutput,
 		CounterpartyReceivedHTLCOutput, HolderFundingOutput, HolderHTLCOutput, PackageSolvingData,
-		PackageTemplate, RevokedHTLCOutput, RevokedOutput, WEIGHT_REVOKED_OUTPUT,
+		verify_channel_type_features, PackageTemplate, RevokedHTLCOutput, RevokedOutput,
+		WEIGHT_REVOKED_OUTPUT,
 	};
 	use crate::chain::Txid;
 	use crate::ln::chan_utils::{
@@ -1838,7 +1912,7 @@ mod tests {
 				let dumb_scalar = SecretKey::from_slice(&<Vec<u8>>::from_hex("0101010101010101010101010101010101010101010101010101010101010101").unwrap()[..]).unwrap();
 				let dumb_point = PublicKey::from_secret_key(&secp_ctx, &dumb_scalar);
 				let hash = PaymentHash([1; 32]);
-				let htlc = HTLCOutputInCommitment { offered: false, amount_msat: 1_000_000, cltv_expiry: 0, payment_hash: hash, transaction_output_index: None };
+				let htlc = HTLCOutputInCommitment { offered: false, amount_msat: 1_000_000, cltv_expiry: 0, payment_hash: hash, transaction_output_index: None, rgb_amount: None, asset_amount: None };
 				let mut channel_parameters = ChannelTransactionParameters::test_dummy(0);
 				channel_parameters.channel_type_features =
 					ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
@@ -1857,7 +1931,7 @@ mod tests {
 				let dumb_scalar = SecretKey::from_slice(&<Vec<u8>>::from_hex("0101010101010101010101010101010101010101010101010101010101010101").unwrap()[..]).unwrap();
 				let dumb_point = PublicKey::from_secret_key(&secp_ctx, &dumb_scalar);
 				let hash = PaymentHash([1; 32]);
-				let htlc = HTLCOutputInCommitment { offered: true, amount_msat: $amt, cltv_expiry: $expiry, payment_hash: hash, transaction_output_index: None };
+				let htlc = HTLCOutputInCommitment { offered: true, amount_msat: $amt, cltv_expiry: $expiry, payment_hash: hash, transaction_output_index: None, rgb_amount: None, asset_amount: None };
 				let mut channel_parameters = ChannelTransactionParameters::test_dummy(0);
 				channel_parameters.channel_type_features = $features;
 				PackageSolvingData::CounterpartyReceivedHTLCOutput(
@@ -1876,7 +1950,7 @@ mod tests {
 				let dumb_point = PublicKey::from_secret_key(&secp_ctx, &dumb_scalar);
 				let hash = PaymentHash([1; 32]);
 				let preimage = PaymentPreimage([2;32]);
-				let htlc = HTLCOutputInCommitment { offered: false, amount_msat: $amt, cltv_expiry: 0, payment_hash: hash, transaction_output_index: None };
+				let htlc = HTLCOutputInCommitment { offered: false, amount_msat: $amt, cltv_expiry: 0, payment_hash: hash, transaction_output_index: None, rgb_amount: None, asset_amount: None };
 				let mut channel_parameters = ChannelTransactionParameters::test_dummy(0);
 				channel_parameters.channel_type_features = $features;
 				PackageSolvingData::CounterpartyOfferedHTLCOutput(
@@ -1899,6 +1973,8 @@ mod tests {
 					cltv_expiry: 420,
 					payment_hash: PaymentHash::from(preimage),
 					transaction_output_index: None,
+					rgb_amount: None,
+					asset_amount: None,
 				};
 				let funding_outpoint = channel_parameters.funding_outpoint.unwrap();
 				let commitment_tx = HolderCommitmentTransaction::dummy(0, funding_outpoint, vec![htlc.clone()]);
@@ -1914,6 +1990,7 @@ mod tests {
 						per_commitment_number: trusted_tx.commitment_number(),
 						per_commitment_point: trusted_tx.per_commitment_point(),
 						feerate_per_kw: trusted_tx.negotiated_feerate_per_kw(),
+						rgb_htlc_anchor: None,
 						htlc,
 						preimage: Some(preimage),
 						counterparty_sig: commitment_tx.counterparty_htlc_sigs[0].clone(),
@@ -1936,6 +2013,8 @@ mod tests {
 					cltv_expiry: $cltv_expiry,
 					payment_hash: PaymentHash::from(PaymentPreimage([2;32])),
 					transaction_output_index: None,
+					rgb_amount: None,
+					asset_amount: None,
 				};
 				let funding_outpoint = channel_parameters.funding_outpoint.unwrap();
 				let commitment_tx = HolderCommitmentTransaction::dummy(0, funding_outpoint, vec![htlc.clone()]);
@@ -1951,6 +2030,7 @@ mod tests {
 						per_commitment_number: trusted_tx.commitment_number(),
 						per_commitment_point: trusted_tx.per_commitment_point(),
 						feerate_per_kw: trusted_tx.negotiated_feerate_per_kw(),
+						rgb_htlc_anchor: None,
 						htlc,
 						preimage: None,
 						counterparty_sig: commitment_tx.counterparty_htlc_sigs[0].clone(),
@@ -2286,5 +2366,144 @@ mod tests {
 			assert_eq!(bumped_fee_rate, (506, 506));
 			logger.assert_log_regex("lightning::chain::package", regex::Regex::new(r"Naive fee bump of 63s does not meet min relay fee requirements of 253s").unwrap(), 1);
 		}
+	}
+
+	#[test]
+	fn an_rgb_channel_type_is_permitted_so_its_monitor_reads_back() {
+		let mut rgb = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+		rgb.set_rgb_channel_required();
+		assert!(!rgb.requires_unknown_bits());
+		verify_channel_type_features(&Some(rgb), None)
+			.expect("an RGB channel's monitor has to survive a restart");
+
+		let mut asset = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		asset.set_asset_channel_required();
+		assert!(!asset.requires_unknown_bits());
+		verify_channel_type_features(&Some(asset), None)
+			.expect("an asset channel's monitor has to survive a restart");
+
+		let mut unknown = ChannelTypeFeatures::empty();
+		unknown.set_required_custom_bit(1000).unwrap();
+		assert!(verify_channel_type_features(&Some(unknown), None).is_err());
+	}
+
+	#[test]
+	fn an_asset_channels_holder_htlc_claims_are_final_as_signed() {
+		let mut asset = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		asset.set_asset_channel_required();
+		for outp in [
+			dumb_accepted_htlc_output!(asset.clone()),
+			dumb_offered_htlc_output!(1000, asset.clone()),
+		] {
+			let package = PackageTemplate::build_package(fake_txid(1), 0, outp, 0);
+			assert!(!package.is_malleable());
+			assert!(package.requires_external_funding());
+		}
+
+		let legacy = ChannelTypeFeatures::only_static_remote_key();
+		for outp in [
+			dumb_accepted_htlc_output!(legacy.clone()),
+			dumb_offered_htlc_output!(1000, legacy.clone()),
+		] {
+			let package = PackageTemplate::build_package(fake_txid(1), 0, outp, 0);
+			assert!(!package.is_malleable());
+			assert!(!package.requires_external_funding());
+		}
+
+		let zero_fee = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		for outp in [
+			dumb_accepted_htlc_output!(zero_fee.clone()),
+			dumb_offered_htlc_output!(1000, zero_fee.clone()),
+		] {
+			let package = PackageTemplate::build_package(fake_txid(1), 0, outp, 0);
+			assert!(package.is_malleable());
+			assert!(package.requires_external_funding());
+		}
+	}
+
+	#[test]
+	fn an_asset_channels_other_claims_are_separate_and_funded_by_a_child() {
+		let claims = |features: ChannelTypeFeatures| {
+			let secp_ctx = Secp256k1::new();
+			let key = SecretKey::from_slice(&[1; 32]).unwrap();
+			let point = PublicKey::from_secret_key(&secp_ctx, &key);
+			let mut channel_parameters = ChannelTransactionParameters::test_dummy(0);
+			channel_parameters.channel_type_features = features.clone();
+			let htlc = HTLCOutputInCommitment {
+				offered: true,
+				amount_msat: 354_000,
+				cltv_expiry: 0,
+				payment_hash: PaymentHash([1; 32]),
+				transaction_output_index: None,
+				rgb_amount: None,
+				asset_amount: None,
+			};
+			[
+				dumb_counterparty_offered_output!(354_000, features.clone()),
+				dumb_counterparty_received_output!(354_000, 500, features.clone()),
+				PackageSolvingData::RevokedOutput(RevokedOutput::build(
+					point,
+					key,
+					Amount::from_sat(20_000),
+					channel_parameters.clone(),
+					0,
+				)),
+				PackageSolvingData::RevokedHTLCOutput(RevokedHTLCOutput::build(
+					point,
+					key,
+					htlc,
+					channel_parameters,
+					0,
+				)),
+			]
+		};
+
+		let mut asset = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		asset.set_asset_channel_required();
+		for outp in claims(asset) {
+			let package = PackageTemplate::build_package(fake_txid(1), 0, outp.clone(), 0);
+			let other = PackageTemplate::build_package(fake_txid(1), 1, outp, 0);
+			assert!(package.is_asset_claim());
+			assert!(!package.is_malleable());
+			assert!(package.requires_external_funding());
+			assert!(!package.can_merge_with(&other, 0));
+		}
+
+		for outp in claims(ChannelTypeFeatures::anchors_zero_fee_commitments()) {
+			let package = PackageTemplate::build_package(fake_txid(1), 0, outp, 0);
+			assert!(!package.is_asset_claim());
+			assert!(package.is_malleable());
+			assert!(!package.requires_external_funding());
+		}
+	}
+
+	#[test]
+	fn an_asset_claim_whose_input_is_spent_elsewhere_leaves_whole() {
+		let mut asset = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		asset.set_asset_channel_required();
+		let spent = BitcoinOutPoint { txid: fake_txid(1), vout: 0 };
+		let other = BitcoinOutPoint { txid: fake_txid(1), vout: 1 };
+		for outp in [
+			dumb_offered_htlc_output!(1000, asset.clone()),
+			dumb_accepted_htlc_output!(asset.clone()),
+			dumb_counterparty_offered_output!(354_000, asset.clone()),
+			dumb_counterparty_received_output!(354_000, 500, asset.clone()),
+		] {
+			let mut package = PackageTemplate::build_package(fake_txid(1), 0, outp, 0);
+			let locktime = package.package_locktime(0);
+			assert!(package.split_package(&other).is_none());
+			assert_eq!(package.outpoints(), vec![&spent]);
+
+			let split = package.split_package(&spent).unwrap();
+			assert_eq!(split.outpoints(), vec![&spent]);
+			assert!(!split.is_malleable());
+			assert_eq!(split.package_locktime(0), locktime);
+			assert!(package.outpoints().is_empty());
+		}
+
+		let legacy = dumb_offered_htlc_output!(1000, ChannelTypeFeatures::only_static_remote_key());
+		let mut package = PackageTemplate::build_package(fake_txid(1), 0, legacy, 0);
+		assert!(package.split_package(&spent).is_none());
+		assert_eq!(package.outpoints(), vec![&spent]);
 	}
 }

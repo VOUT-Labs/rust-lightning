@@ -8,10 +8,16 @@ use bitcoin::secp256k1::{self, PublicKey, Secp256k1};
 
 use crate::ln::chan_utils::{
 	commit_tx_fee_sat, htlc_success_tx_weight, htlc_timeout_tx_weight, htlc_tx_fees_sat,
+	RgbClosingAnchor, RgbClosingOutputs, RgbCommitmentAnchor,
 	second_stage_tx_fees_sat, ChannelTransactionParameters, CommitmentTransaction,
-	HTLCOutputInCommitment,
+	AssetCommitmentInput, HTLCOutputInCommitment,
 };
 use crate::ln::channel::{CommitmentStats, ANCHOR_OUTPUT_VALUE_SATOSHI};
+use crate::ln::rgb::{
+	RgbBalanceOutputs, RgbChannelState, RgbClosingRequest, RgbCommitmentAllocation,
+	RgbCommitmentRequest, RgbHtlc, RgbHtlcRequest, RgbOutputAmount,
+};
+use crate::sign::ChannelSigner;
 use crate::prelude::*;
 use crate::types::features::ChannelTypeFeatures;
 use crate::util::logger::Logger;
@@ -173,10 +179,145 @@ pub(crate) trait TxBuilder {
 		&self, local: bool, commitment_number: u64, per_commitment_point: &PublicKey,
 		channel_parameters: &ChannelTransactionParameters, secp_ctx: &Secp256k1<secp256k1::All>,
 		value_to_self_msat: u64, htlcs_in_tx: Vec<HTLCOutputInCommitment>, feerate_per_kw: u32,
-		broadcaster_dust_limit_satoshis: u64, logger: &L,
+		broadcaster_dust_limit_satoshis: u64, rgb: Option<RgbCommitmentInput<'_>>, logger: &L,
+	) -> (CommitmentTransaction, CommitmentStats)
+	where
+		L::Target: Logger,
+	{
+		self.build_anchored_commitment_transaction(
+			local,
+			commitment_number,
+			per_commitment_point,
+			channel_parameters,
+			secp_ctx,
+			value_to_self_msat,
+			htlcs_in_tx,
+			feerate_per_kw,
+			broadcaster_dust_limit_satoshis,
+			rgb,
+			None,
+			logger,
+		)
+	}
+	fn build_anchored_commitment_transaction<L: Deref>(
+		&self, local: bool, commitment_number: u64, per_commitment_point: &PublicKey,
+		channel_parameters: &ChannelTransactionParameters, secp_ctx: &Secp256k1<secp256k1::All>,
+		value_to_self_msat: u64, htlcs_in_tx: Vec<HTLCOutputInCommitment>, feerate_per_kw: u32,
+		broadcaster_dust_limit_satoshis: u64, rgb: Option<RgbCommitmentInput<'_>>,
+		asset: Option<AssetCommitmentInput<'_>>, logger: &L,
 	) -> (CommitmentTransaction, CommitmentStats)
 	where
 		L::Target: Logger;
+}
+
+pub(crate) struct RgbCommitmentInput<'a> {
+	pub state: RgbChannelState,
+	pub signer: &'a dyn ChannelSigner,
+}
+
+struct RgbAnchorFor<'a> {
+	input: &'a RgbCommitmentInput<'a>,
+	for_counterparty: bool,
+}
+
+pub(crate) fn commitment_allocation(
+	state: &RgbChannelState, for_counterparty: bool, nondust_htlcs: &[HTLCOutputInCommitment],
+) -> Option<RgbCommitmentAllocation> {
+	let htlcs = nondust_htlcs
+		.iter()
+		.map(|htlc| {
+			htlc.rgb_amount.map(|amount| RgbHtlc { offered: htlc.offered, amount })
+		})
+		.collect::<Option<Vec<_>>>()?;
+	state.allocate(for_counterparty, &htlcs).ok()
+}
+
+pub(crate) fn resolve_rgb_outputs(
+	allocation: &RgbCommitmentAllocation, balances: &RgbBalanceOutputs,
+	nondust_htlcs: &[HTLCOutputInCommitment],
+) -> Option<Vec<RgbOutputAmount>> {
+	if allocation.htlcs.len() != nondust_htlcs.len() {
+		return None;
+	}
+	let placed = [
+		(allocation.to_broadcaster, balances.to_broadcaster),
+		(allocation.to_countersignatory, balances.to_countersignatory),
+	]
+	.into_iter()
+	.chain(
+		allocation
+			.htlcs
+			.iter()
+			.copied()
+			.zip(nondust_htlcs.iter().map(|htlc| htlc.transaction_output_index)),
+	);
+
+	let mut outputs = Vec::new();
+	for (amount, vout) in placed {
+		if amount == 0 {
+			continue;
+		}
+		outputs.push(RgbOutputAmount { vout: vout?, amount });
+	}
+	Some(outputs)
+}
+
+pub(crate) struct RgbClosingInput<'a> {
+	pub local_amount: u64,
+	pub remote_amount: u64,
+	pub signer: &'a dyn ChannelSigner,
+}
+
+impl RgbClosingAnchor for RgbClosingInput<'_> {
+	fn anchor(
+		&self, closing: &bitcoin::Transaction, placed: &RgbClosingOutputs,
+	) -> Option<[u8; 32]> {
+		let mut outputs = Vec::with_capacity(2);
+		for (amount, vout) in
+			[(self.local_amount, placed.to_holder), (self.remote_amount, placed.to_counterparty)]
+		{
+			if amount == 0 {
+				continue;
+			}
+			outputs.push(RgbOutputAmount { vout: vout?, amount });
+		}
+		outputs.sort_unstable_by_key(|output| output.vout);
+		self.signer.rgb_closing_anchor(&RgbClosingRequest {
+			closing,
+			anchor_vout: placed.anchor,
+			outputs: &outputs,
+		})
+	}
+}
+
+impl RgbCommitmentAnchor for RgbAnchorFor<'_> {
+	fn anchor(
+		&self, commitment_number: u64, commitment: &bitcoin::Transaction,
+		balances: &RgbBalanceOutputs, nondust_htlcs: &[HTLCOutputInCommitment],
+	) -> Option<[u8; 32]> {
+		let allocation =
+			commitment_allocation(&self.input.state, self.for_counterparty, nondust_htlcs)?;
+		let outputs = resolve_rgb_outputs(&allocation, balances, nondust_htlcs)?;
+		self.input.signer.rgb_commitment_anchor(&RgbCommitmentRequest {
+			commitment_number,
+			for_counterparty: self.for_counterparty,
+			commitment,
+			outputs: &outputs,
+		})
+	}
+
+	fn htlc_anchor(
+		&self, commitment_number: u64, htlc_transaction: &bitcoin::Transaction,
+		htlc: &HTLCOutputInCommitment,
+	) -> Option<[u8; 32]> {
+		self.input.signer.rgb_htlc_anchor(&RgbHtlcRequest {
+			commitment_number,
+			for_counterparty: self.for_counterparty,
+			htlc_transaction,
+			anchor_vout: htlc_transaction.output.len() as u32,
+			amount: htlc.rgb_amount,
+		})
+	}
 }
 
 pub(crate) struct SpecTxBuilder {}
@@ -321,11 +462,12 @@ impl TxBuilder for SpecTxBuilder {
 
 		(local_balance_before_fee_msat, remote_balance_before_fee_msat)
 	}
-	fn build_commitment_transaction<L: Deref>(
+	fn build_anchored_commitment_transaction<L: Deref>(
 		&self, local: bool, commitment_number: u64, per_commitment_point: &PublicKey,
 		channel_parameters: &ChannelTransactionParameters, secp_ctx: &Secp256k1<secp256k1::All>,
 		value_to_self_msat: u64, mut htlcs_in_tx: Vec<HTLCOutputInCommitment>, feerate_per_kw: u32,
-		broadcaster_dust_limit_satoshis: u64, logger: &L,
+		broadcaster_dust_limit_satoshis: u64, rgb: Option<RgbCommitmentInput<'_>>,
+		asset: Option<AssetCommitmentInput<'_>>, logger: &L,
 	) -> (CommitmentTransaction, CommitmentStats)
 	where
 		L::Target: Logger,
@@ -446,7 +588,7 @@ impl TxBuilder for SpecTxBuilder {
 		} else {
 			channel_parameters.as_counterparty_broadcastable()
 		};
-		let tx = CommitmentTransaction::new(
+		let tx = CommitmentTransaction::new_anchored(
 			commitment_number,
 			per_commitment_point,
 			to_broadcaster_value_sat,
@@ -454,6 +596,9 @@ impl TxBuilder for SpecTxBuilder {
 			feerate_per_kw,
 			htlcs_in_tx,
 			&directed_parameters,
+			rgb.as_ref().map(|input| RgbAnchorFor { input, for_counterparty: !local }).as_ref()
+				.map(|anchor| anchor as &dyn RgbCommitmentAnchor),
+			asset,
 			secp_ctx,
 		);
 
@@ -465,5 +610,259 @@ impl TxBuilder for SpecTxBuilder {
 				remote_balance_before_fee_msat,
 			},
 		)
+	}
+}
+
+#[cfg(test)]
+mod rgb_tests {
+	use super::*;
+	use crate::types::payment::PaymentHash;
+
+	const TOTAL: u64 = 50_000_000_000;
+	const PAYMENT: u64 = 123_456_789;
+	const BASE_LOCAL: u64 = 49_310_000_000;
+	const BASE_REMOTE: u64 = 690_000_000;
+
+	fn htlc(offered: bool, rgb_amount: Option<u64>, amount_msat: u64) -> HTLCOutputInCommitment {
+		HTLCOutputInCommitment {
+			offered,
+			amount_msat,
+			cltv_expiry: 500,
+			payment_hash: PaymentHash([7; 32]),
+			transaction_output_index: None,
+			rgb_amount,
+			asset_amount: None,
+		}
+	}
+
+	#[test]
+	fn allocation_reads_offered_from_the_broadcasters_side() {
+		let state = RgbChannelState::new(BASE_LOCAL, BASE_REMOTE);
+
+		let ours = commitment_allocation(&state, false, &[htlc(true, Some(PAYMENT), 2_000_000)])
+			.expect("allocation");
+		assert_eq!(ours.to_broadcaster, BASE_LOCAL - PAYMENT);
+		assert_eq!(ours.to_countersignatory, BASE_REMOTE);
+		assert_eq!(ours.total(), TOTAL);
+
+		let theirs = commitment_allocation(&state, true, &[htlc(false, Some(PAYMENT), 2_000_000)])
+			.expect("allocation");
+		assert_eq!(theirs.to_broadcaster, BASE_REMOTE);
+		assert_eq!(theirs.to_countersignatory, BASE_LOCAL - PAYMENT);
+		assert_eq!(theirs.total(), TOTAL);
+
+		assert_eq!(ours.to_broadcaster, theirs.to_countersignatory);
+		assert_eq!(ours.to_countersignatory, theirs.to_broadcaster);
+	}
+
+	#[test]
+	fn allocation_follows_the_htlcs_into_output_order() {
+		let state = RgbChannelState::new(1_000, 1_000);
+		let a = htlc(true, Some(100), 3_000_000);
+		let b = htlc(false, Some(250), 1_000_000);
+
+		let forwards = commitment_allocation(&state, false, &[a.clone(), b.clone()]).unwrap();
+		let backwards = commitment_allocation(&state, false, &[b, a]).unwrap();
+
+		assert_eq!(forwards.to_broadcaster, 900);
+		assert_eq!(forwards.to_countersignatory, 750);
+		assert_eq!(forwards.htlcs, vec![100, 250]);
+		assert_eq!(backwards.htlcs, vec![250, 100]);
+		assert_eq!(forwards.to_broadcaster, backwards.to_broadcaster);
+		assert_eq!(forwards.to_countersignatory, backwards.to_countersignatory);
+		assert_eq!(forwards.total(), backwards.total());
+	}
+
+	#[test]
+	fn an_htlc_without_an_rgb_amount_refuses_to_allocate() {
+		let state = RgbChannelState::new(BASE_LOCAL, BASE_REMOTE);
+		assert!(commitment_allocation(&state, false, &[htlc(true, None, 2_000_000)]).is_none());
+	}
+
+	struct RgbSigner {
+		anchor: [u8; 32],
+		asked: crate::sync::Mutex<Option<(u64, bool, usize, Vec<RgbOutputAmount>)>>,
+	}
+
+	impl ChannelSigner for RgbSigner {
+		fn get_per_commitment_point(
+			&self, _idx: u64, _secp_ctx: &Secp256k1<secp256k1::All>,
+		) -> Result<PublicKey, ()> {
+			unimplemented!()
+		}
+		fn release_commitment_secret(&self, _idx: u64) -> Result<[u8; 32], ()> {
+			unimplemented!()
+		}
+		fn validate_holder_commitment(
+			&self, _holder_tx: &crate::ln::chan_utils::HolderCommitmentTransaction,
+			_outbound_htlc_preimages: Vec<crate::types::payment::PaymentPreimage>,
+		) -> Result<(), ()> {
+			unimplemented!()
+		}
+		fn validate_counterparty_revocation(
+			&self, _idx: u64, _secret: &secp256k1::SecretKey,
+		) -> Result<(), ()> {
+			unimplemented!()
+		}
+		fn pubkeys(
+			&self, _secp_ctx: &Secp256k1<secp256k1::All>,
+		) -> crate::ln::chan_utils::ChannelPublicKeys {
+			unimplemented!()
+		}
+		fn new_funding_pubkey(
+			&self, _splice_parent_funding_txid: bitcoin::Txid,
+			_secp_ctx: &Secp256k1<secp256k1::All>,
+		) -> PublicKey {
+			unimplemented!()
+		}
+		fn channel_keys_id(&self) -> [u8; 32] {
+			[0; 32]
+		}
+		fn rgb_commitment_anchor(&self, request: &RgbCommitmentRequest<'_>) -> Option<[u8; 32]> {
+			*self.asked.lock().unwrap() = Some((
+				request.commitment_number,
+				request.for_counterparty,
+				request.commitment.output.len(),
+				request.outputs.to_vec(),
+			));
+			Some(self.anchor)
+		}
+	}
+
+	fn three_output_commitment() -> bitcoin::Transaction {
+		let txout = |sats| bitcoin::TxOut {
+			value: bitcoin::Amount::from_sat(sats),
+			script_pubkey: bitcoin::ScriptBuf::new(),
+		};
+		bitcoin::Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: Vec::new(),
+			output: vec![txout(2_000), txout(1_000), txout(330)],
+		}
+	}
+
+	#[test]
+	fn the_signer_is_asked_for_the_anchor_with_the_allocation_on_real_outputs() {
+		let signer = RgbSigner { anchor: [0x5a; 32], asked: crate::sync::Mutex::new(None) };
+		let input = RgbCommitmentInput {
+			state: RgbChannelState::new(BASE_LOCAL, BASE_REMOTE),
+			signer: &signer,
+		};
+		let bridge = RgbAnchorFor { input: &input, for_counterparty: true };
+
+		let commitment = three_output_commitment();
+		let mut htlcs = vec![htlc(false, Some(PAYMENT), 2_000_000)];
+		htlcs[0].transaction_output_index = Some(0);
+		let balances = RgbBalanceOutputs { to_broadcaster: Some(2), to_countersignatory: Some(1) };
+		let anchor = bridge.anchor(42, &commitment, &balances, &htlcs);
+
+		assert_eq!(anchor, Some([0x5a; 32]));
+		let (number, for_counterparty, output_count, outputs) =
+			signer.asked.lock().unwrap().clone().expect("the signer was asked");
+		assert_eq!(number, 42);
+		assert!(for_counterparty);
+		assert_eq!(output_count, 3);
+		assert_eq!(
+			outputs,
+			vec![
+				RgbOutputAmount { vout: 2, amount: BASE_REMOTE },
+				RgbOutputAmount { vout: 1, amount: BASE_LOCAL - PAYMENT },
+				RgbOutputAmount { vout: 0, amount: PAYMENT },
+			]
+		);
+		assert_eq!(outputs.iter().map(|o| o.amount).sum::<u64>(), TOTAL);
+	}
+
+	#[test]
+	fn an_allocation_with_nowhere_to_put_the_asset_is_refused() {
+		let state = RgbChannelState::new(BASE_LOCAL, BASE_REMOTE);
+		let allocation = commitment_allocation(&state, false, &[]).unwrap();
+		let gone = RgbBalanceOutputs { to_broadcaster: None, to_countersignatory: Some(0) };
+		assert!(resolve_rgb_outputs(&allocation, &gone, &[]).is_none());
+
+		let empty = RgbChannelState::new(0, BASE_REMOTE);
+		let allocation = commitment_allocation(&empty, false, &[]).unwrap();
+		let resolved = resolve_rgb_outputs(&allocation, &gone, &[]).expect("nothing to place");
+		assert_eq!(resolved, vec![RgbOutputAmount { vout: 0, amount: BASE_REMOTE }]);
+	}
+
+	#[test]
+	fn an_htlc_count_that_does_not_match_the_allocation_is_refused() {
+		let state = RgbChannelState::new(BASE_LOCAL, BASE_REMOTE);
+		let allocation = commitment_allocation(&state, false, &[]).unwrap();
+		let mut extra = vec![htlc(true, Some(PAYMENT), 2_000_000)];
+		extra[0].transaction_output_index = Some(0);
+		let balances = RgbBalanceOutputs { to_broadcaster: Some(1), to_countersignatory: Some(2) };
+		assert!(resolve_rgb_outputs(&allocation, &balances, &extra).is_none());
+	}
+
+	#[test]
+	fn a_signer_that_does_not_do_rgb_answers_none_by_default() {
+		struct Plain;
+		impl ChannelSigner for Plain {
+			fn get_per_commitment_point(
+				&self, _idx: u64, _secp_ctx: &Secp256k1<secp256k1::All>,
+			) -> Result<PublicKey, ()> {
+				unimplemented!()
+			}
+			fn release_commitment_secret(&self, _idx: u64) -> Result<[u8; 32], ()> {
+				unimplemented!()
+			}
+			fn validate_holder_commitment(
+				&self, _holder_tx: &crate::ln::chan_utils::HolderCommitmentTransaction,
+				_outbound_htlc_preimages: Vec<crate::types::payment::PaymentPreimage>,
+			) -> Result<(), ()> {
+				unimplemented!()
+			}
+			fn validate_counterparty_revocation(
+				&self, _idx: u64, _secret: &secp256k1::SecretKey,
+			) -> Result<(), ()> {
+				unimplemented!()
+			}
+			fn pubkeys(
+				&self, _secp_ctx: &Secp256k1<secp256k1::All>,
+			) -> crate::ln::chan_utils::ChannelPublicKeys {
+				unimplemented!()
+			}
+			fn new_funding_pubkey(
+				&self, _splice_parent_funding_txid: bitcoin::Txid,
+				_secp_ctx: &Secp256k1<secp256k1::All>,
+			) -> PublicKey {
+				unimplemented!()
+			}
+			fn channel_keys_id(&self) -> [u8; 32] {
+				[0; 32]
+			}
+		}
+		let input =
+			RgbCommitmentInput { state: RgbChannelState::new(1, 1), signer: &Plain };
+		let bridge = RgbAnchorFor { input: &input, for_counterparty: false };
+		let empty = bitcoin::Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: Vec::new(),
+			output: Vec::new(),
+		};
+		let balances = RgbBalanceOutputs { to_broadcaster: Some(0), to_countersignatory: Some(0) };
+		assert_eq!(bridge.anchor(1, &empty, &balances, &[]), None);
+	}
+
+	#[test]
+	fn the_offset_carries_a_settled_payment_with_no_htlc_left() {
+		let state = RgbChannelState {
+			local_amount: BASE_LOCAL,
+			remote_amount: BASE_REMOTE,
+			local_offset: -(PAYMENT as i64),
+		};
+		let ours = commitment_allocation(&state, false, &[]).unwrap();
+		assert_eq!(ours.to_broadcaster, 49_186_543_211);
+		assert_eq!(ours.to_countersignatory, 813_456_789);
+		assert_eq!(ours.total(), TOTAL);
+
+		let in_flight =
+			commitment_allocation(&RgbChannelState::new(BASE_LOCAL, BASE_REMOTE), false,
+				&[htlc(true, Some(PAYMENT), 2_000_000)]).unwrap();
+		assert_eq!(ours.to_broadcaster, in_flight.to_broadcaster);
 	}
 }

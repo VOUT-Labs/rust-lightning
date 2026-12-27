@@ -1908,6 +1908,8 @@ fn test_trampoline_onion_payload_assembly_values() {
 				fee_msat: 3_000,
 				cltv_expiry_delta: 24,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 			// Carol
 			RouteHop {
@@ -1918,6 +1920,8 @@ fn test_trampoline_onion_payload_assembly_values() {
 				fee_msat: 153_000,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 		],
 		blinded_tail: Some(BlindedTail {
@@ -2227,6 +2231,8 @@ fn test_trampoline_onion_payload_construction_vectors() {
 				fee_msat: 0,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 			// Carol
 			RouteHop {
@@ -2237,6 +2243,8 @@ fn test_trampoline_onion_payload_construction_vectors() {
 				fee_msat: 0,
 				cltv_expiry_delta: 0,
 				maybe_announced_channel: false,
+				rgb_amount: None,
+				asset_amount: None,
 			},
 		],
 		blinded_tail: None,

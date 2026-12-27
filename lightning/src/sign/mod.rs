@@ -623,6 +623,8 @@ pub struct HTLCDescriptor {
 	pub preimage: Option<PaymentPreimage>,
 	/// The counterparty's signature required to spend the HTLC output.
 	pub counterparty_sig: Signature,
+	/// RGB anchor for the HTLC transaction.
+	pub rgb_htlc_anchor: Option<[u8; 32]>,
 }
 
 impl_writeable_tlv_based!(HTLCDescriptor, {
@@ -634,6 +636,7 @@ impl_writeable_tlv_based!(HTLCDescriptor, {
 	(8, htlc, required),
 	(10, preimage, option),
 	(12, counterparty_sig, required),
+	(827173, rgb_htlc_anchor, option),
 });
 
 impl HTLCDescriptor {
@@ -836,6 +839,48 @@ pub trait ChannelSigner {
 	///
 	/// This method is *not* asynchronous. Instead, the value must be cached locally.
 	fn channel_keys_id(&self) -> [u8; 32];
+
+	/// Returns the MPC commitment for an RGB channel commitment.
+	fn rgb_commitment_anchor(
+		&self, _request: &crate::ln::rgb::RgbCommitmentRequest<'_>,
+	) -> Option<[u8; 32]> {
+		None
+	}
+
+	/// Returns the MPC commitment for an RGB HTLC spend.
+	fn rgb_htlc_anchor(
+		&self, _request: &crate::ln::rgb::RgbHtlcRequest<'_>,
+	) -> Option<[u8; 32]> {
+		None
+	}
+
+	/// Returns the initial RGB balances, local first.
+	fn rgb_channel_amounts(
+		&self, _opening: &crate::ln::rgb::RgbChannelOpening<'_>,
+	) -> Option<(u64, u64)> {
+		None
+	}
+
+	/// Returns the MPC commitment for an RGB cooperative close.
+	fn rgb_closing_anchor(
+		&self, _request: &crate::ln::rgb::RgbClosingRequest<'_>,
+	) -> Option<[u8; 32]> {
+		None
+	}
+
+	/// Returns the asset commitment anchor script.
+	fn asset_commitment_anchor(
+		&self, _request: &crate::ln::chan_utils::AssetCommitmentRequest<'_>,
+	) -> Option<ScriptBuf> {
+		None
+	}
+
+	/// Returns the asset cooperative close anchor script.
+	fn asset_closing_anchor(
+		&self, _request: &crate::ln::chan_utils::AssetClosingRequest<'_>,
+	) -> Option<ScriptBuf> {
+		None
+	}
 }
 
 /// Represents the secret key material used for encrypting Peer Storage.
@@ -1526,6 +1571,11 @@ impl EcdsaChannelSigner for InMemorySigner {
 		_outbound_htlc_preimages: Vec<PaymentPreimage>, secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> Result<(Signature, Vec<Signature>), ()> {
 		assert!(channel_parameters.is_populated(), "Channel parameters must be fully populated");
+		if channel_parameters.channel_type_features.supports_asset_channel()
+			&& commitment_tx.asset_anchor().is_none()
+		{
+			return Err(());
+		}
 
 		let trusted_tx = commitment_tx.trust();
 		let keys = trusted_tx.keys();
@@ -1547,7 +1597,7 @@ impl EcdsaChannelSigner for InMemorySigner {
 		let commitment_txid = built_tx.txid;
 
 		let mut htlc_sigs = Vec::with_capacity(commitment_tx.nondust_htlcs().len());
-		for htlc in commitment_tx.nondust_htlcs() {
+		for (index, htlc) in commitment_tx.nondust_htlcs().iter().enumerate() {
 			let holder_selected_contest_delay = channel_parameters.holder_selected_contest_delay;
 			let chan_type = &channel_parameters.channel_type_features;
 			let htlc_tx = chan_utils::build_htlc_transaction(
@@ -1558,15 +1608,10 @@ impl EcdsaChannelSigner for InMemorySigner {
 				chan_type,
 				&keys.broadcaster_delayed_payment_key,
 				&keys.revocation_key,
+				commitment_tx.rgb_htlc_anchor(index),
 			);
 			let htlc_redeemscript = chan_utils::get_htlc_redeemscript(&htlc, chan_type, &keys);
-			let htlc_sighashtype = if chan_type.supports_anchors_zero_fee_htlc_tx()
-				|| chan_type.supports_anchor_zero_fee_commitments()
-			{
-				EcdsaSighashType::SinglePlusAnyoneCanPay
-			} else {
-				EcdsaSighashType::All
-			};
+			let htlc_sighashtype = chan_utils::htlc_tx_sighash_type(chan_type);
 			let htlc_sighash = hash_to_message!(
 				&sighash::SighashCache::new(&htlc_tx)
 					.p2wsh_signature_hash(
@@ -1593,6 +1638,11 @@ impl EcdsaChannelSigner for InMemorySigner {
 		commitment_tx: &HolderCommitmentTransaction, secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> Result<Signature, ()> {
 		assert!(channel_parameters.is_populated(), "Channel parameters must be fully populated");
+		if channel_parameters.channel_type_features.supports_asset_channel()
+			&& commitment_tx.asset_anchor().is_none()
+		{
+			return Err(());
+		}
 
 		let funding_key = self.funding_key(channel_parameters.splice_parent_funding_txid);
 		let funding_pubkey = funding_key.public_key(secp_ctx);
@@ -1740,6 +1790,14 @@ impl EcdsaChannelSigner for InMemorySigner {
 		let channel_parameters =
 			&htlc_descriptor.channel_derivation_parameters.transaction_parameters;
 		assert!(channel_parameters.is_populated(), "Channel parameters must be fully populated");
+		if channel_parameters.channel_type_features.supports_asset_channel()
+			&& (input != 0
+				|| !chan_utils::is_asset_htlc_transaction(
+					htlc_tx,
+					htlc_descriptor.htlc.to_bitcoin_amount(),
+				)) {
+			return Err(());
+		}
 
 		let witness_script = htlc_descriptor.witness_script(secp_ctx);
 		let sighash = &sighash::SighashCache::new(&*htlc_tx)
